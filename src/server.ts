@@ -9,6 +9,7 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import * as crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { buildMarkdownRichDiff } from './markdown-diff.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -945,6 +946,46 @@ function parseUnifiedDiff(patch: string): {
   return { hunks, isBinary, truncated };
 }
 
+async function readOldSideFileText(
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: DiffMode,
+  oldFilePath: string,
+  commitSha?: string
+): Promise<string> {
+  try {
+    if (diffMode === 'uncommitted' || diffMode === 'staged') {
+      const { stdout } = await runGit(repoPath, ['show', `HEAD:${oldFilePath}`], 5 * 1024 * 1024);
+      return stdout;
+    }
+    if (diffMode === 'unstaged') {
+      const { stdout } = await runGit(repoPath, ['show', `:${oldFilePath}`], 5 * 1024 * 1024);
+      return stdout;
+    }
+    if (diffMode === 'commit') {
+      const target = commitSha || 'HEAD';
+      const parent = await resolveCommitParent(repoPath, target);
+      if (parent === EMPTY_TREE_SHA) return '';
+      const { stdout } = await runGit(repoPath, ['show', `${parent}:${oldFilePath}`], 5 * 1024 * 1024);
+      return stdout;
+    }
+    if (diffMode === 'three-dot') {
+      const mbRes = await runGit(repoPath, ['merge-base', baseRef, headRef]).catch(() => ({
+        stdout: baseRef,
+      }));
+      const base = mbRes.stdout.trim() || baseRef;
+      const { stdout } = await runGit(repoPath, ['show', `${base}:${oldFilePath}`], 5 * 1024 * 1024);
+      return stdout;
+    }
+    // two-dot or working
+    const { stdout } = await runGit(repoPath, ['show', `${baseRef}:${oldFilePath}`], 5 * 1024 * 1024);
+    return stdout;
+  } catch {
+    return '';
+  }
+}
+
 async function readNewSideFileLines(
   repoPath: string,
   headRef: string,
@@ -1612,6 +1653,65 @@ server.registerTool(
       return {
         content: [{ type: 'text', text: `Loaded diff for ${args.filePath}` }],
         structuredContent: diff,
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { error: msg },
+      };
+    }
+  }
+);
+
+server.registerTool(
+  'app_get_markdown_preview',
+  {
+    title: 'Get Markdown Rich Diff Preview',
+    description:
+      'Render a Markdown file diff with block-level added/deleted/modified annotations, CJK-aware inline highlights, KaTeX math, and source line mappings.',
+    inputSchema: {
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
+      filePath: z.string(),
+      oldPath: z.string().optional(),
+      status: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha, filePath, oldPath, status }) => {
+    try {
+      const absPath = path.join(repoPath, filePath);
+      const oldText =
+        status === 'A' || status === 'U'
+          ? ''
+          : await readOldSideFileText(
+              repoPath,
+              baseRef,
+              headRef,
+              diffMode,
+              oldPath || filePath,
+              commitSha
+            );
+      const newLines =
+        status === 'D'
+          ? []
+          : (await readNewSideFileLines(repoPath, headRef, diffMode, filePath, commitSha)) || [];
+      const newText = newLines.join('\n');
+
+      const preview = buildMarkdownRichDiff(filePath, absPath, oldText, newText);
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `Rendered Markdown preview for ${filePath} (+${preview.counts.added}, -${preview.counts.deleted}, ~${preview.counts.modified}).`,
+          },
+        ],
+        structuredContent: preview as unknown as Record<string, unknown>,
       };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);

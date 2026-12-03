@@ -25,6 +25,7 @@ Antigravity's built-in Review pane focuses on uncommitted working-tree edits or 
   - Configurable & persisted default **Context Lines** (`3`, `10`, `20`, `50`, `Full file`, or custom count) plus a per-file one-click **Expand All / Fold** toggle
   - Expandable hidden lines (`+20` / `Expand all`) that seamlessly merge adjacent hunks
   - **In-File & Cross-File Diff Search**: Press `Cmd/Ctrl + F` to highlight and step through matches in the current file, or `Cmd/Ctrl + Shift + F` to search across all changed files and jump straight to any matching line
+  - **Rich Markdown Preview Diff + KaTeX**: On `.md` / `.mdx` files, toggle between `<> Source` and `📄 Preview` to view rendered Markdown with KaTeX math formulas, block-level added/deleted/modified indicators, CJK-aware word-level inline highlights, filter chips, Before/Diff paragraph toggling, and inline commenting mapped back to exact source line numbers
   - Ignore whitespace (`-w`) toggle & one-click **Open** to view the full file in Antigravity's side pane
 - **Native Conversation Sync**:
   - Click `+` or any line number to comment; **`Shift + Click`** another line number to select a multi-line range

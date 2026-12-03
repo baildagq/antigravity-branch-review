@@ -136,6 +136,44 @@ interface DraftAnchor {
   endLine: number;
   editingId?: string;
   initialBody?: string;
+  overrideSnippet?: string;
+  mdBlockId?: string;
+}
+
+interface PreviewBlock {
+  id: string;
+  status: 'unchanged' | 'added' | 'deleted' | 'modified';
+  kind:
+    | 'heading'
+    | 'paragraph'
+    | 'list_item'
+    | 'blockquote'
+    | 'code'
+    | 'table'
+    | 'hr'
+    | 'math_block';
+  listType?: 'ul' | 'ol';
+  listOrder?: number;
+  html: string;
+  oldHtml?: string;
+  newHtml?: string;
+  oldStartLine?: number;
+  oldEndLine?: number;
+  newStartLine?: number;
+  newEndLine?: number;
+  rawSnippet: string;
+}
+
+interface MarkdownPreviewResult {
+  filePath: string;
+  absPath: string;
+  error?: string;
+  counts: {
+    added: number;
+    deleted: number;
+    modified: number;
+  };
+  blocks: PreviewBlock[];
 }
 
 interface SearchMatch {
@@ -158,8 +196,14 @@ const state = {
   summary: null as DiffSummary | null,
   selectedFile: '' as string,
   fileDiffCache: new Map<string, FileDiff>(),
+  mdPreviewCache: new Map<string, MarkdownPreviewResult>(),
   loadingSummary: false,
   loadingFile: false,
+  loadingMdPreview: false,
+  mdViewMode: 'source' as 'source' | 'preview',
+  mdFilters: { added: true, deleted: true, modified: true },
+  mdBeforeBlockIds: new Set<string>(),
+  mdChangeCursor: -1,
   error: '' as string,
   comments: [] as ReviewComment[],
   viewedFiles: new Set<string>(),
@@ -377,6 +421,14 @@ async function callTool<T = Record<string, unknown>>(
   return (res.structuredContent || {}) as T;
 }
 
+function isMarkdownFile(filePath: string): boolean {
+  return /\.(md|markdown|mdx)$/i.test(filePath);
+}
+
+function mdPreviewCacheKey(filePath: string): string {
+  return `${state.selectedRepo}::${state.baseRef}::${state.headRef}::${state.diffMode}::${state.commitSha}::${filePath}`;
+}
+
 function effectiveContextForFile(filePath: string): number {
   return state.expandedFullFiles.has(filePath) ? 99999 : state.contextLines;
 }
@@ -434,13 +486,16 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
   }
   state.error = typeof payload.error === 'string' ? payload.error : '';
   state.fileDiffCache.clear();
+  state.mdPreviewCache.clear();
+  state.mdBeforeBlockIds.clear();
+  state.mdChangeCursor = -1;
   state.draft = null;
 
   if (state.summary && state.summary.files.length > 0) {
     const keep = state.summary.files.some((f) => f.filePath === state.selectedFile);
     state.selectedFile = keep ? state.selectedFile : state.summary.files[0].filePath;
     renderAll();
-    await loadFileDiff(state.selectedFile);
+    await loadActiveFileView(state.selectedFile);
   } else {
     state.selectedFile = '';
     renderAll();
@@ -474,6 +529,9 @@ async function refreshDiff() {
   state.loadingSummary = true;
   state.error = '';
   state.fileDiffCache.clear();
+  state.mdPreviewCache.clear();
+  state.mdBeforeBlockIds.clear();
+  state.mdChangeCursor = -1;
   state.expandedFullFiles.clear();
   state.globalSearchResults = [];
   state.globalSearchRanQuery = '';
@@ -500,7 +558,7 @@ async function refreshDiff() {
       const keep = res.summary.files.some((f) => f.filePath === state.selectedFile);
       state.selectedFile = keep ? state.selectedFile : res.summary.files[0].filePath;
       renderAll();
-      await loadFileDiff(state.selectedFile);
+      await loadActiveFileView(state.selectedFile);
     } else {
       state.selectedFile = '';
       renderAll();
@@ -509,6 +567,51 @@ async function refreshDiff() {
     state.loadingSummary = false;
     state.error = e instanceof Error ? e.message : String(e);
     renderAll();
+  }
+}
+
+async function loadMarkdownPreview(filePath: string) {
+  if (!filePath || !state.summary) return;
+  const key = mdPreviewCacheKey(filePath);
+  if (state.mdPreviewCache.has(key)) {
+    renderDiffPane();
+    return;
+  }
+  const fileInfo = state.summary.files.find((f) => f.filePath === filePath);
+  state.loadingMdPreview = true;
+  renderDiffPane();
+  try {
+    const preview = await callTool<MarkdownPreviewResult>('app_get_markdown_preview', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+      filePath,
+      oldPath: fileInfo?.oldPath,
+      status: fileInfo?.status,
+    });
+    state.mdPreviewCache.set(key, preview);
+  } catch (e) {
+    state.mdPreviewCache.set(key, {
+      filePath,
+      absPath: `${state.selectedRepo}/${filePath}`,
+      error: e instanceof Error ? e.message : String(e),
+      counts: { added: 0, deleted: 0, modified: 0 },
+      blocks: [],
+    });
+  } finally {
+    state.loadingMdPreview = false;
+    renderDiffPane();
+  }
+}
+
+async function loadActiveFileView(filePath: string) {
+  if (!filePath) return;
+  if (isMarkdownFile(filePath) && state.mdViewMode === 'preview') {
+    await loadMarkdownPreview(filePath);
+  } else {
+    await loadFileDiff(filePath);
   }
 }
 
@@ -639,7 +742,8 @@ async function syncContextIfAttached() {
 async function saveDraftComment(body: string) {
   if (!state.draft || !body.trim()) return;
   const d = state.draft;
-  const snippet = extractCodeSnippet(d.filePath, d.side, d.startLine, d.endLine);
+  const snippet =
+    d.overrideSnippet ?? extractCodeSnippet(d.filePath, d.side, d.startLine, d.endLine);
   const res = await callTool<{ comments: ReviewComment[] }>('app_save_comment', {
     id: d.editingId,
     repoPath: state.selectedRepo,
@@ -961,7 +1065,7 @@ function applyInFileSearchHighlights(scrollToActive: boolean) {
 
   const needle = state.searchCaseSensitive ? rawQuery : rawQuery.toLowerCase();
   const qLen = rawQuery.length;
-  const cells = container.querySelectorAll('.code-cell');
+  const cells = container.querySelectorAll('.code-cell, .md-block-content');
   const hits: HTMLElement[] = [];
 
   cells.forEach((cell) => {
@@ -970,7 +1074,11 @@ function applyInFileSearchHighlights(scrollToActive: boolean) {
     let cur = walker.nextNode();
     while (cur) {
       const parentEl = cur.parentElement;
-      if (!parentEl?.classList.contains('diff-sign') && cur.nodeValue) {
+      if (
+        !parentEl?.classList.contains('diff-sign') &&
+        !parentEl?.closest('.katex') &&
+        cur.nodeValue
+      ) {
         textNodes.push(cur as Text);
       }
       cur = walker.nextNode();
@@ -2317,12 +2425,14 @@ function renderSidebar() {
       if (!fp) return;
       state.selectedFile = fp;
       state.draft = null;
+      state.mdBeforeBlockIds.clear();
+      state.mdChangeCursor = -1;
       if (window.innerWidth <= 620) {
         state.sidebarOpen = false;
         renderHeader();
       }
       renderSidebar();
-      loadFileDiff(fp);
+      loadActiveFileView(fp);
     });
   });
 }
@@ -2644,6 +2754,208 @@ function buildSplitRows(diff: FileDiff): string {
   `;
 }
 
+function buildMarkdownPreviewHtml(preview: MarkdownPreviewResult): string {
+  const { added, deleted, modified } = preview.counts;
+  const totalChanges = added + deleted + modified;
+  const lblAdd = state.isZh ? `段落新增 (${added})` : `Added (${added})`;
+  const lblDel = state.isZh ? `段落删除 (${deleted})` : `Deleted (${deleted})`;
+  const lblMod = state.isZh ? `段落有修改 (${modified})` : `Modified (${modified})`;
+
+  const filterBar = `
+    <div class="md-filter-bar">
+      <label class="md-filter-chip md-chip-add">
+        <input type="checkbox" id="chk-md-add" ${state.mdFilters.added ? 'checked' : ''} />
+        <span class="md-dot md-dot-add"></span>
+        <span>${lblAdd}</span>
+      </label>
+      <label class="md-filter-chip md-chip-del">
+        <input type="checkbox" id="chk-md-del" ${state.mdFilters.deleted ? 'checked' : ''} />
+        <span class="md-dot md-dot-del"></span>
+        <span>${lblDel}</span>
+      </label>
+      <label class="md-filter-chip md-chip-mod">
+        <input type="checkbox" id="chk-md-mod" ${state.mdFilters.modified ? 'checked' : ''} />
+        <span class="md-dot md-dot-mod"></span>
+        <span>${lblMod}</span>
+      </label>
+      <div class="spacer"></div>
+      <button class="btn" id="btn-md-prev-chg" ${totalChanges === 0 ? 'disabled' : ''}>↑ ${
+        state.isZh ? '上一处' : 'Prev'
+      }</button>
+      <button class="btn" id="btn-md-next-chg" ${totalChanges === 0 ? 'disabled' : ''}>↓ ${
+        state.isZh ? '下一处' : 'Next'
+      }</button>
+    </div>
+  `;
+
+  const fileComments = state.comments.filter((c) => c.filePath === preview.filePath);
+  const renderedCommentIds = new Set<string>();
+
+  const blocksHtml = preview.blocks
+    .map((b) => {
+      if (b.status === 'deleted' && !state.mdFilters.deleted) {
+        return '';
+      }
+
+      const hlOn =
+        (b.status === 'added' && state.mdFilters.added) ||
+        (b.status === 'modified' && state.mdFilters.modified) ||
+        b.status === 'deleted';
+      const showBefore = b.status === 'modified' && state.mdBeforeBlockIds.has(b.id);
+
+      let iconHtml = '';
+      if (b.status === 'added' && state.mdFilters.added) {
+        iconHtml = `<span class="md-status-icon md-icon-added" title="${
+          state.isZh ? '新增段落' : 'Added block'
+        }">+</span>`;
+      } else if (b.status === 'deleted') {
+        iconHtml = `<span class="md-status-icon md-icon-deleted" title="${
+          state.isZh ? '已删除段落' : 'Deleted block'
+        }">−</span>`;
+      } else if (b.status === 'modified' && state.mdFilters.modified) {
+        iconHtml = `<span class="md-status-icon md-icon-modified" title="${
+          state.isZh ? '修改段落' : 'Modified block'
+        }">✎</span>`;
+      }
+
+      let innerHtml = b.html;
+      if (b.status === 'modified') {
+        if (showBefore && b.oldHtml) {
+          innerHtml = `<span class="md-before-pill">${
+            state.isZh ? '修改前 (Base)' : 'Before (Base)'
+          }</span>${b.oldHtml}`;
+        } else if (!state.mdFilters.modified && b.newHtml) {
+          innerHtml = b.newHtml;
+        }
+      }
+
+      if (b.kind === 'list_item') {
+        const marker = b.listType === 'ol' ? `${b.listOrder ?? 1}.` : '•';
+        innerHtml = `<div class="md-list-bullet"><span class="md-list-marker">${marker}</span><div class="md-list-body">${innerHtml}</div></div>`;
+      }
+
+      const targetSide: 'new' | 'old' = b.status === 'deleted' ? 'old' : 'new';
+      const startLine = targetSide === 'old' ? b.oldStartLine || 1 : b.newStartLine || 1;
+      const endLine = targetSide === 'old' ? b.oldEndLine || startLine : b.newEndLine || startLine;
+      const lineTag = startLine === endLine ? `L${startLine}` : `L${startLine}-${endLine}`;
+
+      const beforeToggleBtn =
+        b.status === 'modified' && b.oldHtml
+          ? `<button class="btn ${showBefore ? 'btn-active' : ''}" data-md-before="${esc(b.id)}">${
+              showBefore
+                ? state.isZh
+                  ? '看 Diff'
+                  : 'Diff'
+                : state.isZh
+                  ? '修改前'
+                  : 'Before'
+            }</button>`
+          : '';
+
+      const actionsHtml = `
+        <div class="md-block-actions">
+          ${beforeToggleBtn}
+          <button class="btn" data-md-source-side="${targetSide}" data-md-source-line="${startLine}" title="${
+            state.isZh ? '跳转到源码 Diff 对应行' : 'Jump to line in Source Diff'
+          }">&lt;&gt; ${lineTag}</button>
+          <button class="btn btn-primary" data-md-comment-block="${esc(b.id)}" title="${
+            state.isZh ? '针对该段落添加评论' : 'Comment on this block'
+          }">+ Comment</button>
+        </div>
+      `;
+
+      // Match existing comments falling inside this block's source line range
+      const matchedComments = fileComments.filter((c) => {
+        if (renderedCommentIds.has(c.id)) return false;
+        if (c.side !== targetSide) return false;
+        if (c.endLine >= startLine && c.startLine <= endLine) {
+          renderedCommentIds.add(c.id);
+          return true;
+        }
+        return false;
+      });
+
+      const showDraft =
+        state.draft &&
+        state.draft.filePath === preview.filePath &&
+        (state.draft.mdBlockId === b.id ||
+          (!state.draft.mdBlockId &&
+            state.draft.side === targetSide &&
+            state.draft.endLine >= startLine &&
+            state.draft.startLine <= endLine));
+
+      let commentsSection = '';
+      if (matchedComments.length > 0 || showDraft) {
+        const cards: string[] = [];
+        for (const c of matchedComments) {
+          if (state.draft?.editingId === c.id) continue;
+          const range =
+            c.startLine === c.endLine ? `L${c.startLine}` : `L${c.startLine}-L${c.endLine}`;
+          const sideLabel = c.side === 'old' ? ' (base)' : '';
+          cards.push(`
+            <div class="comment-card ${c.status === 'sent' ? 'sent' : ''}" data-comment-id="${esc(c.id)}">
+              <div class="comment-card-header">
+                <span class="comment-line-tag">${range}${sideLabel}</span>
+                ${c.status === 'sent' ? '<span class="sent-tag">Sent</span>' : ''}
+                <div class="spacer"></div>
+                <button class="btn btn-edit-cmt" data-id="${esc(c.id)}">Edit</button>
+                <button class="btn btn-danger btn-del-cmt" data-id="${esc(c.id)}">Delete</button>
+              </div>
+              <div class="comment-body">${esc(c.body)}</div>
+            </div>
+          `);
+        }
+        if (showDraft && state.draft) {
+          const d = state.draft;
+          const range =
+            d.startLine === d.endLine ? `L${d.startLine}` : `L${d.startLine}-L${d.endLine}`;
+          cards.push(`
+            <div class="comment-card comment-editor">
+              <div class="comment-card-header">
+                <span class="comment-line-tag">${range}${d.side === 'old' ? ' (base/deleted)' : ''}</span>
+              </div>
+              <textarea id="draft-textarea" placeholder="Write your review comment or change request...">${esc(
+                d.initialBody || ''
+              )}</textarea>
+              <div class="comment-editor-actions">
+                <span class="hint-text">⌘/Ctrl + Enter to save · Esc to cancel</span>
+                <div style="display:flex;gap:6px;">
+                  <button class="btn" id="btn-cancel-draft">Cancel</button>
+                  <button class="btn btn-primary" id="btn-save-draft">${
+                    d.editingId ? 'Update' : 'Add Comment'
+                  }</button>
+                </div>
+              </div>
+            </div>
+          `);
+        }
+        if (cards.length > 0) {
+          commentsSection = `<div class="md-block-comments">${cards.join('')}</div>`;
+        }
+      }
+
+      const isChangedAttr = b.status !== 'unchanged' ? 'data-md-changed="1"' : '';
+      return `
+        <div class="md-block md-status-${b.status} ${hlOn ? 'md-hl-on' : ''} ${
+          showBefore ? 'md-show-before' : ''
+        }" data-md-block-id="${esc(b.id)}" ${isChangedAttr}>
+          <div class="md-block-gutter">${iconHtml}</div>
+          <div class="md-block-content">${innerHtml}</div>
+          ${actionsHtml}
+        </div>
+        ${commentsSection}
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="md-preview-wrap">
+      ${filterBar}
+      ${blocksHtml || '<div class="empty-state"><p>Empty Markdown document.</p></div>'}
+    </div>
+  `;
+}
+
 function renderDiffPane() {
   const el = document.getElementById('diff-pane');
   if (!el) return;
@@ -2681,11 +2993,15 @@ function renderDiffPane() {
       ? state.summary.files[fileIdx + 1]
       : null;
 
+  const isMd = isMarkdownFile(fileInfo.filePath);
+  const showingMdPreview = isMd && state.mdViewMode === 'preview';
   const diff = state.fileDiffCache.get(diffCacheKey(fileInfo.filePath));
+  const mdPreview = showingMdPreview ? state.mdPreviewCache.get(mdPreviewCacheKey(fileInfo.filePath)) : undefined;
   const viewedChecked = state.viewedFiles.has(fileInfo.filePath) ? 'checked' : '';
   const renameLabel = fileInfo.oldPath ? `${fileInfo.oldPath} → ` : '';
   const isFileFullExpanded = state.expandedFullFiles.has(fileInfo.filePath);
   const canToggleExpand =
+    !showingMdPreview &&
     state.contextLines < 99999 &&
     fileInfo.status !== 'D' &&
     !fileInfo.isBinary &&
@@ -2707,7 +3023,15 @@ function renderDiffPane() {
       : '⇕ Expand All';
 
   let bodyHtml = '';
-  if (state.loadingFile || !diff) {
+  if (showingMdPreview) {
+    if (state.loadingMdPreview || !mdPreview) {
+      bodyHtml = `<div class="empty-state">Rendering Markdown preview for <code>${esc(fileInfo.filePath)}</code>...</div>`;
+    } else if (mdPreview.error) {
+      bodyHtml = `<div class="error-banner">${esc(mdPreview.error)}</div>`;
+    } else {
+      bodyHtml = buildMarkdownPreviewHtml(mdPreview);
+    }
+  } else if (state.loadingFile || !diff) {
     bodyHtml = `<div class="empty-state">Loading diff for <code>${esc(fileInfo.filePath)}</code>...</div>`;
   } else if (diff.error) {
     bodyHtml = `<div class="error-banner">${esc(diff.error)}</div>`;
@@ -2732,12 +3056,28 @@ function renderDiffPane() {
   const scrollEl = el.querySelector('.diff-scroll');
   const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
 
+  const mdToggleHtml = isMd
+    ? `<div class="view-seg" title="${
+        state.isZh ? '切换源码 Diff / Markdown 富文本预览 Diff' : 'Switch Source Diff / Rich Markdown Preview'
+      }">
+         <button id="btn-md-source" class="${!showingMdPreview ? 'active' : ''}">&lt;&gt; ${
+           state.isZh ? '源码' : 'Source'
+         }</button>
+         <button id="btn-md-preview" class="${showingMdPreview ? 'active' : ''}">📄 ${
+           state.isZh ? '预览' : 'Preview'
+         }</button>
+       </div>`
+    : '';
+
+  const absPathForOpen = diff?.absPath || mdPreview?.absPath || `${state.selectedRepo}/${fileInfo.filePath}`;
+
   el.innerHTML = `
     <div class="file-header">
       <span class="status-badge status-${fileInfo.status}">${fileInfo.status}</span>
       <span class="file-header-path">${esc(renameLabel + fileInfo.filePath)}</span>
       <span class="stat-add">+${fileInfo.additions}</span>
       <span class="stat-del">-${fileInfo.deletions}</span>
+      ${mdToggleHtml}
       <label class="viewed-toggle">
         <input type="checkbox" id="chk-viewed" ${viewedChecked} /> Viewed
       </label>
@@ -2756,16 +3096,32 @@ function renderDiffPane() {
       ${bodyHtml}
       <div class="file-footer-nav">
         <button class="btn" id="btn-footer-prev" ${prevFile ? '' : 'disabled'}>← ${prevFile ? esc(prevFile.filePath.split('/').pop() || '') : 'Prev'}</button>
-        <span class="hint-text">File ${fileIdx + 1} of ${state.summary.files.length} · Click + or line number to comment (Shift+click for range)</span>
+        <span class="hint-text">File ${fileIdx + 1} of ${state.summary.files.length} · ${
+          showingMdPreview
+            ? state.isZh
+              ? '悬停任意段落可添加评论、查看修改前或跳转源码行'
+              : 'Hover any paragraph to comment, view Before, or jump to Source line'
+            : 'Click + or line number to comment (Shift+click for range)'
+        }</span>
         <button class="btn btn-primary" id="btn-footer-next" ${nextFile ? '' : 'disabled'}>${nextFile ? `Mark Viewed & Next →` : 'Last File'}</button>
       </div>
     </div>
   `;
 
   const newScrollEl = el.querySelector('#diff-scroll');
-  if (newScrollEl && prevScrollTop > 0 && !state.loadingFile) {
+  if (newScrollEl && prevScrollTop > 0 && !state.loadingFile && !state.loadingMdPreview) {
     newScrollEl.scrollTop = prevScrollTop;
   }
+
+  el.querySelector('#btn-md-source')?.addEventListener('click', () => {
+    state.mdViewMode = 'source';
+    loadFileDiff(fileInfo.filePath);
+  });
+
+  el.querySelector('#btn-md-preview')?.addEventListener('click', () => {
+    state.mdViewMode = 'preview';
+    loadMarkdownPreview(fileInfo.filePath);
+  });
 
   el.querySelector('#chk-viewed')?.addEventListener('change', () => {
     toggleFileViewed(fileInfo.filePath);
@@ -2781,16 +3137,101 @@ function renderDiffPane() {
   });
 
   el.querySelector('#btn-open-file')?.addEventListener('click', () => {
-    if (diff?.absPath) openFileInAntigravity(diff.absPath);
+    if (absPathForOpen) openFileInAntigravity(absPathForOpen);
   });
 
   const goFile = (fp?: string) => {
     if (!fp) return;
     state.selectedFile = fp;
     state.draft = null;
+    state.mdBeforeBlockIds.clear();
+    state.mdChangeCursor = -1;
     renderSidebar();
-    loadFileDiff(fp);
+    loadActiveFileView(fp);
   };
+
+  // Markdown Preview controls
+  if (showingMdPreview && mdPreview) {
+    el.querySelector('#chk-md-add')?.addEventListener('change', (ev) => {
+      state.mdFilters.added = (ev.target as HTMLInputElement).checked;
+      renderDiffPane();
+    });
+    el.querySelector('#chk-md-del')?.addEventListener('change', (ev) => {
+      state.mdFilters.deleted = (ev.target as HTMLInputElement).checked;
+      renderDiffPane();
+    });
+    el.querySelector('#chk-md-mod')?.addEventListener('change', (ev) => {
+      state.mdFilters.modified = (ev.target as HTMLInputElement).checked;
+      renderDiffPane();
+    });
+
+    const stepMdChange = (delta: number) => {
+      const nodes = Array.from(el.querySelectorAll('.md-block[data-md-changed="1"]')) as HTMLElement[];
+      if (nodes.length === 0) return;
+      state.mdChangeCursor =
+        state.mdChangeCursor < 0
+          ? delta > 0
+            ? 0
+            : nodes.length - 1
+          : (state.mdChangeCursor + delta + nodes.length) % nodes.length;
+      const target = nodes[state.mdChangeCursor];
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      target.classList.remove('md-block-flash');
+      void target.offsetWidth;
+      target.classList.add('md-block-flash');
+    };
+
+    el.querySelector('#btn-md-prev-chg')?.addEventListener('click', () => stepMdChange(-1));
+    el.querySelector('#btn-md-next-chg')?.addEventListener('click', () => stepMdChange(1));
+
+    el.querySelectorAll('[data-md-before]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const id = btn.getAttribute('data-md-before');
+        if (!id) return;
+        if (state.mdBeforeBlockIds.has(id)) state.mdBeforeBlockIds.delete(id);
+        else state.mdBeforeBlockIds.add(id);
+        renderDiffPane();
+      });
+    });
+
+    el.querySelectorAll('[data-md-source-line]').forEach((btn) => {
+      btn.addEventListener('click', async (ev) => {
+        ev.stopPropagation();
+        const side = (btn.getAttribute('data-md-source-side') as 'new' | 'old') || 'new';
+        const line = parseInt(btn.getAttribute('data-md-source-line') || '1', 10);
+        state.mdViewMode = 'source';
+        state.pendingJump = { filePath: fileInfo.filePath, side, line };
+        await loadFileDiff(fileInfo.filePath);
+      });
+    });
+
+    el.querySelectorAll('[data-md-comment-block]').forEach((btn) => {
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        const id = btn.getAttribute('data-md-comment-block');
+        const blk = mdPreview.blocks.find((x) => x.id === id);
+        if (!blk) return;
+        const side: 'new' | 'old' = blk.status === 'deleted' ? 'old' : 'new';
+        const startLine = side === 'old' ? blk.oldStartLine || 1 : blk.newStartLine || 1;
+        const endLine = side === 'old' ? blk.oldEndLine || startLine : blk.newEndLine || startLine;
+        state.draft = {
+          filePath: fileInfo.filePath,
+          side,
+          startLine,
+          endLine,
+          overrideSnippet: blk.rawSnippet,
+          mdBlockId: blk.id,
+        };
+        renderDiffPane();
+        const ta = document.getElementById('draft-textarea') as HTMLTextAreaElement | null;
+        if (ta) {
+          ta.focus();
+          ta.scrollIntoView({ block: 'nearest' });
+        }
+      });
+    });
+  }
 
   el.querySelector('#btn-prev-file')?.addEventListener('click', () => goFile(prevFile?.filePath));
   el.querySelector('#btn-next-file')?.addEventListener('click', () => goFile(nextFile?.filePath));
@@ -3025,7 +3466,7 @@ function renderDrawer() {
       if (fp) {
         state.selectedFile = fp;
         renderSidebar();
-        await loadFileDiff(fp);
+        await loadActiveFileView(fp);
         const row = document.querySelector(`[data-comment-id="${id}"]`);
         row?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
