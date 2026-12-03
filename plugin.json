@@ -1,0 +1,22 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "branch-review",
+  "displayName": "Branch Review",
+  "version": "1.0.0",
+  "description": "Review any Git branch, commit, or worktree diff right in the Antigravity side panel, leave inline line/range comments, and sync feedback directly into your conversation.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open Branch Review for my current repository or worktree",
+    "Compare my current feature branch against main in Branch Review",
+    "Read my pending Branch Review comments and address them"
+  ],
+  "license": "MIT",
+  "keywords": [
+    "git",
+    "diff",
+    "code-review",
+    "branch",
+    "worktree",
+    "mcp-app"
+  ]
+}

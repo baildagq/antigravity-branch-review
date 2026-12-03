@@ -1,0 +1,2221 @@
+import {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+} from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod';
+
+const WORKING_REF = '__WORKING__';
+
+interface RepoInfo {
+  path: string;
+  name: string;
+  parentLabel: string;
+  branch: string;
+  dirtyCount: number;
+  mtimeMs: number;
+}
+
+interface RefItem {
+  name: string;
+  sha: string;
+  date: string;
+}
+
+interface RefsData {
+  repoPath: string;
+  currentBranch: string;
+  defaultOriginBranch: string;
+  localBranches: RefItem[];
+  remoteBranches: RefItem[];
+  tags: RefItem[];
+  suggestedBase: string;
+  suggestedHead: string;
+  suggestedMode: 'three-dot' | 'two-dot' | 'working';
+}
+
+interface FileSummary {
+  filePath: string;
+  oldPath?: string;
+  status: 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | 'T';
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+
+interface DiffSummary {
+  repoPath: string;
+  baseRef: string;
+  headRef: string;
+  diffMode: 'three-dot' | 'two-dot' | 'working';
+  mergeBase: string;
+  commits: { sha: string; subject: string }[];
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  files: FileSummary[];
+  viewedFiles: string[];
+}
+
+interface DiffLine {
+  type: 'context' | 'add' | 'del';
+  oldLine: number | null;
+  newLine: number | null;
+  content: string;
+}
+
+interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+interface FileDiff {
+  filePath: string;
+  oldPath?: string;
+  absPath: string;
+  status: string;
+  isBinary: boolean;
+  tooLarge?: boolean;
+  truncated?: boolean;
+  error?: string;
+  totalNewLines: number;
+  hunks: DiffHunk[];
+}
+
+interface ReviewComment {
+  id: string;
+  repoPath: string;
+  baseRef: string;
+  headRef: string;
+  diffMode: string;
+  filePath: string;
+  side: 'new' | 'old';
+  startLine: number;
+  endLine: number;
+  codeSnippet: string;
+  body: string;
+  status: 'open' | 'sent';
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface DraftAnchor {
+  filePath: string;
+  side: 'new' | 'old';
+  startLine: number;
+  endLine: number;
+  editingId?: string;
+  initialBody?: string;
+}
+
+// Application state
+const state = {
+  repos: [] as RepoInfo[],
+  selectedRepo: '' as string,
+  refs: null as RefsData | null,
+  baseRef: '',
+  headRef: '',
+  diffMode: 'three-dot' as 'three-dot' | 'two-dot' | 'working',
+  summary: null as DiffSummary | null,
+  selectedFile: '' as string,
+  fileDiffCache: new Map<string, FileDiff>(),
+  loadingSummary: false,
+  loadingFile: false,
+  error: '' as string,
+  comments: [] as ReviewComment[],
+  viewedFiles: new Set<string>(),
+  viewMode: 'unified' as 'unified' | 'split',
+  fileViewMode: 'tree' as 'tree' | 'list',
+  collapsedDirs: new Set<string>(),
+  ignoreWhitespace: false,
+  contextLines: 10,
+  sidebarOpen: true,
+  fileFilter: '',
+  customPathOpen: false,
+  openPicker: null as 'base' | 'head' | 'mode' | 'ctx' | null,
+  pickerQuery: '',
+  drawerOpen: false,
+  draft: null as DraftAnchor | null,
+  attachedToChat: false,
+  toast: '',
+  canMessage: false,
+  canUpdateContext: false,
+  initializedFromTool: false,
+  isZh: (typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh')) || false,
+};
+
+let toastTimer: number | null = null;
+function showToast(msg: string) {
+  state.toast = msg;
+  renderReviewBar();
+  if (toastTimer) window.clearTimeout(toastTimer);
+  toastTimer = window.setTimeout(() => {
+    state.toast = '';
+    renderReviewBar();
+  }, 3200);
+}
+
+// HTML escaping
+function esc(s: string): string {
+  return s
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// Lightweight syntax highlighting
+const KW_REGEX_BY_EXT: Record<string, RegExp> = {
+  py: /\b(def|class|return|import|from|as|if|elif|else|for|while|with|try|except|finally|raise|yield|async|await|lambda|pass|break|continue|True|False|None|and|or|not|in|is|assert|global|nonlocal)\b/g,
+  js: /\b(function|const|let|var|return|import|export|from|default|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|extends|async|await|typeof|instanceof|true|false|null|undefined|interface|type|enum|public|private|readonly)\b/g,
+  c: /\b(int|float|double|char|void|bool|auto|const|static|struct|class|namespace|template|typename|return|if|else|for|while|switch|case|break|continue|include|define|nullptr|true|false|public|private|protected|virtual|override|__global__|__device__|__shared__)\b/g,
+  sh: /\b(if|then|else|elif|fi|for|do|done|while|case|esac|function|local|export|return|exit|echo)\b/g,
+};
+
+function langGroup(filePath: string): 'py' | 'js' | 'c' | 'sh' | 'plain' {
+  const ext = filePath.split('.').pop()?.toLowerCase() || '';
+  if (ext === 'py' || ext === 'pyi') return 'py';
+  if (['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) return 'js';
+  if (['c', 'cc', 'cpp', 'cxx', 'h', 'hpp', 'cu', 'cuh', 'rs', 'go', 'java'].includes(ext))
+    return 'c';
+  if (['sh', 'bash', 'zsh'].includes(ext)) return 'sh';
+  return 'plain';
+}
+
+function highlightCode(text: string, filePath: string): string {
+  const lang = langGroup(filePath);
+  if (lang === 'plain' || text.length > 600) return esc(text);
+
+  // Split out comments and strings safely in one pass
+  const tokenRe =
+    lang === 'py' || lang === 'sh'
+      ? /(#.*$|"""[\s\S]*?"""|'''[\s\S]*?'''|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')/gm
+      : /(\/\/.*$|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/gm;
+
+  const kwRe = KW_REGEX_BY_EXT[lang];
+  let out = '';
+  let lastIdx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(text)) !== null) {
+    if (m.index > lastIdx) {
+      out += highlightSegment(text.slice(lastIdx, m.index), kwRe);
+    }
+    const tok = m[0];
+    const isComment = tok.startsWith('#') || tok.startsWith('//');
+    out += `<span class="${isComment ? 'tok-cmt' : 'tok-str'}">${esc(tok)}</span>`;
+    lastIdx = m.index + tok.length;
+  }
+  if (lastIdx < text.length) {
+    out += highlightSegment(text.slice(lastIdx), kwRe);
+  }
+  return out;
+}
+
+function highlightSegment(seg: string, kwRe: RegExp): string {
+  const escaped = esc(seg);
+  return escaped
+    .replace(kwRe, '<span class="tok-kw">$1</span>')
+    .replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="tok-num">$1</span>');
+}
+
+// Intra-line word diff for paired del/add lines
+function computeWordHighlight(
+  oldText: string,
+  newText: string
+): { oldHtml: string; newHtml: string } | null {
+  if (oldText.length > 400 || newText.length > 400) return null;
+  let prefix = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (prefix < minLen && oldText[prefix] === newText[prefix]) prefix++;
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+  if (prefix === 0 && suffix === 0) return null;
+  const oldMid = oldText.slice(prefix, oldText.length - suffix);
+  const newMid = newText.slice(prefix, newText.length - suffix);
+  const oldHtml =
+    esc(oldText.slice(0, prefix)) +
+    (oldMid ? `<span class="word-del">${esc(oldMid)}</span>` : '') +
+    esc(oldText.slice(oldText.length - suffix));
+  const newHtml =
+    esc(newText.slice(0, prefix)) +
+    (newMid ? `<span class="word-add">${esc(newMid)}</span>` : '') +
+    esc(newText.slice(newText.length - suffix));
+  return { oldHtml, newHtml };
+}
+
+function formatCommentsForAgent(comments: ReviewComment[]): string {
+  const open = comments.filter((c) => c.status !== 'sent');
+  const list = open.length > 0 ? open : comments;
+  const headLabel = state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
+  const sep = state.diffMode === 'two-dot' ? '..' : '...';
+  const lines: string[] = [
+    `## Branch Review Feedback`,
+    `- **Repository / Worktree**: \`${state.selectedRepo}\``,
+    `- **Diff**: \`${state.baseRef}${sep}${headLabel}\``,
+    `- **Comments**: ${list.length}`,
+    '',
+  ];
+
+  const byFile = new Map<string, ReviewComment[]>();
+  for (const c of list) {
+    const arr = byFile.get(c.filePath) || [];
+    arr.push(c);
+    byFile.set(c.filePath, arr);
+  }
+
+  for (const [fp, fileCmts] of byFile.entries()) {
+    fileCmts.sort((a, b) => a.startLine - b.startLine);
+    lines.push(`### \`${fp}\``);
+    for (const c of fileCmts) {
+      const range =
+        c.startLine === c.endLine ? `L${c.startLine}` : `L${c.startLine}-L${c.endLine}`;
+      const sideTag = c.side === 'old' ? ' (base/deleted side)' : '';
+      lines.push(`- **${fp}:${range}${sideTag}**`);
+      if (c.codeSnippet.trim()) {
+        const snippetLines = c.codeSnippet.split('\n').slice(0, 12);
+        lines.push('  ```');
+        for (const sl of snippetLines) lines.push(`  ${sl}`);
+        lines.push('  ```');
+      }
+      lines.push(`  **Comment**: ${c.body.replace(/\n/g, '\n  ')}`);
+      lines.push('');
+    }
+  }
+
+  lines.push('Please review and address the inline feedback above in the specified repository/worktree.');
+  return lines.join('\n');
+}
+
+// Create MCP App instance
+const app = new App({ name: 'Branch Review', version: '1.0.0' }, {}, { autoResize: false });
+
+async function callTool<T = Record<string, unknown>>(
+  name: string,
+  args: Record<string, unknown> = {}
+): Promise<T> {
+  const res = await app.callServerTool({ name, arguments: args });
+  if (res.isError) {
+    const errText =
+      (res.structuredContent as { error?: string } | undefined)?.error ||
+      res.content?.map((c) => ('text' in c ? c.text : '')).join('\n') ||
+      'Tool error';
+    throw new Error(errText);
+  }
+  return (res.structuredContent || {}) as T;
+}
+
+function diffCacheKey(filePath: string): string {
+  return `${state.selectedRepo}::${state.baseRef}::${state.headRef}::${state.diffMode}::${state.ignoreWhitespace}::${state.contextLines}::${filePath}`;
+}
+
+function extractCodeSnippet(filePath: string, side: 'new' | 'old', startLine: number, endLine: number): string {
+  const diff = state.fileDiffCache.get(diffCacheKey(filePath));
+  if (!diff) return '';
+  const picked: string[] = [];
+  for (const h of diff.hunks) {
+    for (const ln of h.lines) {
+      const num = side === 'old' ? ln.oldLine : ln.newLine;
+      if (num !== null && num >= startLine && num <= endLine) {
+        const prefix = ln.type === 'add' ? '+' : ln.type === 'del' ? '-' : ' ';
+        picked.push(`${num}: ${prefix}${ln.content}`);
+      }
+    }
+  }
+  return picked.join('\n');
+}
+
+// Data loading functions
+async function applyInitialPayload(payload: Record<string, unknown>) {
+  state.initializedFromTool = true;
+  if (Array.isArray(payload.repos)) state.repos = payload.repos as RepoInfo[];
+  if (typeof payload.selectedRepo === 'string') state.selectedRepo = payload.selectedRepo;
+  if (payload.refs) {
+    state.refs = payload.refs as RefsData;
+    state.baseRef = state.refs.suggestedBase;
+    state.headRef = state.refs.suggestedHead;
+    state.diffMode = state.refs.suggestedMode;
+  }
+  if (payload.summary) {
+    const sum = payload.summary as DiffSummary;
+    state.summary = sum;
+    state.baseRef = sum.baseRef;
+    state.headRef = sum.headRef;
+    state.diffMode = sum.diffMode;
+    state.viewedFiles = new Set(sum.viewedFiles || []);
+  }
+  if (Array.isArray(payload.comments)) {
+    state.comments = payload.comments as ReviewComment[];
+  }
+  const prefs = payload.prefs as { contextLines?: number } | undefined;
+  if (typeof prefs?.contextLines === 'number') {
+    state.contextLines = prefs.contextLines;
+  }
+  state.error = typeof payload.error === 'string' ? payload.error : '';
+  state.fileDiffCache.clear();
+  state.draft = null;
+
+  if (state.summary && state.summary.files.length > 0) {
+    const keep = state.summary.files.some((f) => f.filePath === state.selectedFile);
+    state.selectedFile = keep ? state.selectedFile : state.summary.files[0].filePath;
+    renderAll();
+    await loadFileDiff(state.selectedFile);
+  } else {
+    state.selectedFile = '';
+    renderAll();
+  }
+}
+
+async function selectRepo(repoPath: string) {
+  state.selectedRepo = repoPath;
+  state.error = '';
+  state.loadingSummary = true;
+  state.fileDiffCache.clear();
+  state.draft = null;
+  renderAll();
+  try {
+    const refs = await callTool<RefsData>('app_list_refs', { repoPath });
+    state.refs = refs;
+    state.baseRef = refs.suggestedBase;
+    state.headRef = refs.suggestedHead;
+    state.diffMode = refs.suggestedMode;
+    await refreshDiff();
+  } catch (e) {
+    state.loadingSummary = false;
+    state.error = e instanceof Error ? e.message : String(e);
+    renderAll();
+  }
+}
+
+async function refreshDiff() {
+  if (!state.selectedRepo || !state.baseRef || !state.headRef) return;
+  state.loadingSummary = true;
+  state.error = '';
+  state.fileDiffCache.clear();
+  state.draft = null;
+  renderAll();
+  try {
+    const res = await callTool<{ summary: DiffSummary; comments: ReviewComment[] }>(
+      'app_get_diff_summary',
+      {
+        repoPath: state.selectedRepo,
+        baseRef: state.baseRef,
+        headRef: state.headRef,
+        diffMode: state.diffMode,
+      }
+    );
+    state.summary = res.summary;
+    state.comments = res.comments || [];
+    state.viewedFiles = new Set(res.summary.viewedFiles || []);
+    state.loadingSummary = false;
+    if (res.summary.files.length > 0) {
+      const keep = res.summary.files.some((f) => f.filePath === state.selectedFile);
+      state.selectedFile = keep ? state.selectedFile : res.summary.files[0].filePath;
+      renderAll();
+      await loadFileDiff(state.selectedFile);
+    } else {
+      state.selectedFile = '';
+      renderAll();
+    }
+  } catch (e) {
+    state.loadingSummary = false;
+    state.error = e instanceof Error ? e.message : String(e);
+    renderAll();
+  }
+}
+
+async function loadFileDiff(filePath: string) {
+  if (!filePath || !state.summary) return;
+  const key = diffCacheKey(filePath);
+  if (state.fileDiffCache.has(key)) {
+    renderDiffPane();
+    return;
+  }
+  const fileInfo = state.summary.files.find((f) => f.filePath === filePath);
+  state.loadingFile = true;
+  renderDiffPane();
+  try {
+    const diff = await callTool<FileDiff>('app_get_file_diff', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      filePath,
+      oldPath: fileInfo?.oldPath,
+      status: fileInfo?.status,
+      contextLines: state.contextLines,
+      ignoreWhitespace: state.ignoreWhitespace,
+    });
+    state.fileDiffCache.set(key, diff);
+  } catch (e) {
+    state.fileDiffCache.set(key, {
+      filePath,
+      absPath: `${state.selectedRepo}/${filePath}`,
+      status: fileInfo?.status || 'M',
+      isBinary: false,
+      error: e instanceof Error ? e.message : String(e),
+      totalNewLines: 0,
+      hunks: [],
+    });
+  } finally {
+    state.loadingFile = false;
+    renderDiffPane();
+  }
+}
+
+async function expandGap(
+  filePath: string,
+  hunkIndex: number,
+  direction: 'before' | 'after',
+  count: number
+) {
+  const key = diffCacheKey(filePath);
+  const diff = state.fileDiffCache.get(key);
+  if (!diff) return;
+
+  let startNewLine = 1;
+  let endNewLine = 1;
+  let oldLineOffset = 0;
+
+  if (direction === 'before') {
+    const hunk = diff.hunks[hunkIndex];
+    const prevHunk = hunkIndex > 0 ? diff.hunks[hunkIndex - 1] : null;
+    const minNew = prevHunk ? prevHunk.newStart + prevHunk.newLines : 1;
+    endNewLine = hunk.newStart - 1;
+    startNewLine = Math.max(minNew, endNewLine - count + 1);
+    oldLineOffset = hunk.oldStart - hunk.newStart;
+    if (startNewLine > endNewLine) return;
+
+    const res = await callTool<{ lines: DiffLine[] }>('app_expand_context', {
+      repoPath: state.selectedRepo,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      filePath,
+      startNewLine,
+      endNewLine,
+      oldLineOffset,
+    });
+    if (res.lines.length > 0) {
+      hunk.lines = [...res.lines, ...hunk.lines];
+      hunk.newStart = startNewLine;
+      hunk.newLines += res.lines.length;
+      hunk.oldStart = Math.max(1, hunk.oldStart - res.lines.length);
+      hunk.oldLines += res.lines.length;
+      renderDiffPane();
+    }
+  } else {
+    const hunk = diff.hunks[hunkIndex];
+    startNewLine = hunk.newStart + hunk.newLines;
+    endNewLine = Math.min(diff.totalNewLines, startNewLine + count - 1);
+    const lastLine = hunk.lines[hunk.lines.length - 1];
+    oldLineOffset =
+      lastLine && lastLine.oldLine !== null && lastLine.newLine !== null
+        ? lastLine.oldLine - lastLine.newLine
+        : hunk.oldStart + hunk.oldLines - (hunk.newStart + hunk.newLines);
+    if (startNewLine > endNewLine) return;
+
+    const res = await callTool<{ lines: DiffLine[] }>('app_expand_context', {
+      repoPath: state.selectedRepo,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      filePath,
+      startNewLine,
+      endNewLine,
+      oldLineOffset,
+    });
+    if (res.lines.length > 0) {
+      hunk.lines = [...hunk.lines, ...res.lines];
+      hunk.newLines += res.lines.length;
+      hunk.oldLines += res.lines.length;
+      renderDiffPane();
+    }
+  }
+}
+
+async function syncContextIfAttached() {
+  if (!state.attachedToChat || !state.canUpdateContext) return;
+  const openComments = state.comments.filter((c) => c.status !== 'sent');
+  if (openComments.length === 0) {
+    await app.updateModelContext({ content: [] });
+    state.attachedToChat = false;
+  } else {
+    const text = formatCommentsForAgent(openComments);
+    await app.updateModelContext({ content: [{ type: 'text', text }] });
+  }
+  renderReviewBar();
+}
+
+async function saveDraftComment(body: string) {
+  if (!state.draft || !body.trim()) return;
+  const d = state.draft;
+  const snippet = extractCodeSnippet(d.filePath, d.side, d.startLine, d.endLine);
+  const res = await callTool<{ comments: ReviewComment[] }>('app_save_comment', {
+    id: d.editingId,
+    repoPath: state.selectedRepo,
+    baseRef: state.baseRef,
+    headRef: state.headRef,
+    diffMode: state.diffMode,
+    filePath: d.filePath,
+    side: d.side,
+    startLine: d.startLine,
+    endLine: d.endLine,
+    codeSnippet: snippet,
+    body: body.trim(),
+  });
+  state.comments = res.comments || [];
+  state.draft = null;
+  renderSidebar();
+  renderDiffPane();
+  renderReviewBar();
+  renderDrawer();
+  await syncContextIfAttached();
+  showToast('Comment saved');
+}
+
+async function deleteCommentById(id: string) {
+  const res = await callTool<{ comments: ReviewComment[] }>('app_delete_comment', {
+    repoPath: state.selectedRepo,
+    baseRef: state.baseRef,
+    headRef: state.headRef,
+    id,
+    action: 'delete_one',
+  });
+  state.comments = res.comments || [];
+  renderSidebar();
+  renderDiffPane();
+  renderReviewBar();
+  renderDrawer();
+  await syncContextIfAttached();
+}
+
+async function clearAllScopeComments() {
+  const res = await callTool<{ comments: ReviewComment[] }>('app_delete_comment', {
+    repoPath: state.selectedRepo,
+    baseRef: state.baseRef,
+    headRef: state.headRef,
+    action: 'clear_scope',
+  });
+  state.comments = res.comments || [];
+  if (state.attachedToChat && state.canUpdateContext) {
+    await app.updateModelContext({ content: [] });
+    state.attachedToChat = false;
+  }
+  renderSidebar();
+  renderDiffPane();
+  renderReviewBar();
+  renderDrawer();
+  showToast('Cleared comments');
+}
+
+async function attachCommentsToChat() {
+  const openComments = state.comments.filter((c) => c.status !== 'sent');
+  const list = openComments.length > 0 ? openComments : state.comments;
+  if (list.length === 0) return;
+  if (!state.canUpdateContext) {
+    showToast('Attach unavailable in this surface');
+    return;
+  }
+  if (state.attachedToChat) {
+    await app.updateModelContext({ content: [] });
+    state.attachedToChat = false;
+    renderReviewBar();
+    showToast('Detached from chat');
+    return;
+  }
+  const text = formatCommentsForAgent(list);
+  await app.updateModelContext({ content: [{ type: 'text', text }] });
+  state.attachedToChat = true;
+  renderReviewBar();
+  showToast(`Attached ${list.length} comment(s) to next message`);
+}
+
+async function sendCommentsToAgent() {
+  const openComments = state.comments.filter((c) => c.status !== 'sent');
+  const list = openComments.length > 0 ? openComments : state.comments;
+  if (list.length === 0) return;
+  if (!state.canMessage) {
+    showToast('Send unavailable in this surface');
+    return;
+  }
+  const text = formatCommentsForAgent(list);
+  try {
+    const res = await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text }],
+    });
+    if (res?.isError) {
+      showToast('Host rejected message');
+      return;
+    }
+    if (state.attachedToChat && state.canUpdateContext) {
+      await app.updateModelContext({ content: [] });
+      state.attachedToChat = false;
+    }
+    const upd = await callTool<{ comments: ReviewComment[] }>('app_delete_comment', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      action: 'mark_sent',
+    });
+    state.comments = upd.comments || [];
+    state.drawerOpen = false;
+    renderSidebar();
+    renderDiffPane();
+    renderReviewBar();
+    renderDrawer();
+    showToast(`Sent ${list.length} comment(s) to conversation`);
+  } catch (e) {
+    showToast(`Send failed: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
+async function copyCommentsToClipboard() {
+  const openComments = state.comments.filter((c) => c.status !== 'sent');
+  const list = openComments.length > 0 ? openComments : state.comments;
+  if (list.length === 0) return;
+  const text = formatCommentsForAgent(list);
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast('Copied Markdown prompt');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+    showToast('Copied Markdown prompt');
+  }
+}
+
+function toFileUri(absPath: string): string {
+  const normalized = absPath.replace(/\\/g, '/');
+  const encoded = encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F');
+  return encoded.startsWith('/') ? `file://${encoded}` : `file:///${encoded}`;
+}
+
+async function openFileInAntigravity(absPath: string) {
+  try {
+    const res = await app.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri: toFileUri(absPath) },
+      },
+      z.object({ isError: z.boolean().optional() }).passthrough()
+    );
+    if (res?.isError) showToast('Could not open file tab');
+  } catch {
+    showToast('File view action unsupported here');
+  }
+}
+
+async function toggleFileViewed(filePath: string) {
+  const next = !state.viewedFiles.has(filePath);
+  if (next) state.viewedFiles.add(filePath);
+  else state.viewedFiles.delete(filePath);
+  renderSidebar();
+  renderDiffPane();
+  try {
+    await callTool('app_toggle_viewed', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      filePath,
+      viewed: next,
+    });
+  } catch {
+    // ignore
+  }
+}
+
+// Rendering
+function renderShell() {
+  const root = document.getElementById('app')!;
+  root.innerHTML = `
+    <div class="header" id="header"></div>
+    <div class="workspace">
+      <aside class="sidebar" id="sidebar"></aside>
+      <main class="diff-pane" id="diff-pane"></main>
+    </div>
+    <div class="review-bar" id="review-bar"></div>
+    <div class="drawer-backdrop" id="drawer-backdrop">
+      <div class="drawer" id="drawer"></div>
+    </div>
+  `;
+}
+
+function renderRefPopoverHtml(which: 'base' | 'head'): string {
+  if (state.openPicker !== which) return '';
+  const q = state.pickerQuery.trim().toLowerCase();
+  const currentVal = which === 'base' ? state.baseRef : state.headRef;
+
+  const filterList = (items: RefItem[]) =>
+    q ? items.filter((i) => i.name.toLowerCase().includes(q) || i.sha.toLowerCase().includes(q)) : items;
+
+  const locals = filterList(state.refs?.localBranches || []);
+  const remotes = filterList(state.refs?.remoteBranches || []);
+  const tags = filterList(state.refs?.tags || []);
+
+  const sections: string[] = [];
+
+  if (which === 'head' && (!q || 'working tree'.includes(q))) {
+    const active = state.diffMode === 'working' || currentVal === WORKING_REF ? 'active' : '';
+    sections.push(`
+      <div class="ref-group-label">Working Tree</div>
+      <div class="ref-option ${active}" data-pick-which="head" data-pick-val="${WORKING_REF}">
+        <span class="ref-option-name">Working Tree</span>
+        <span class="ref-option-meta">uncommitted</span>
+      </div>
+    `);
+  }
+
+  if (locals.length > 0) {
+    sections.push(`<div class="ref-group-label">Local Branches</div>`);
+    for (const b of locals.slice(0, 40)) {
+      const active = b.name === currentVal ? 'active' : '';
+      sections.push(`
+        <div class="ref-option ${active}" data-pick-which="${which}" data-pick-val="${esc(b.name)}">
+          <span class="ref-option-name" title="${esc(b.name)}">${esc(b.name)}</span>
+          <span class="ref-option-meta">${esc(b.sha)}</span>
+        </div>
+      `);
+    }
+  }
+
+  if (remotes.length > 0) {
+    sections.push(`<div class="ref-group-label">Remote Branches</div>`);
+    for (const b of remotes.slice(0, 40)) {
+      const active = b.name === currentVal ? 'active' : '';
+      sections.push(`
+        <div class="ref-option ${active}" data-pick-which="${which}" data-pick-val="${esc(b.name)}">
+          <span class="ref-option-name" title="${esc(b.name)}">${esc(b.name)}</span>
+          <span class="ref-option-meta">${esc(b.sha)}</span>
+        </div>
+      `);
+    }
+  }
+
+  if (tags.length > 0) {
+    sections.push(`<div class="ref-group-label">Tags</div>`);
+    for (const t of tags.slice(0, 15)) {
+      const active = t.name === currentVal ? 'active' : '';
+      sections.push(`
+        <div class="ref-option ${active}" data-pick-which="${which}" data-pick-val="${esc(t.name)}">
+          <span class="ref-option-name" title="${esc(t.name)}">${esc(t.name)}</span>
+          <span class="ref-option-meta">${esc(t.sha)}</span>
+        </div>
+      `);
+    }
+  }
+
+  const trimmed = state.pickerQuery.trim();
+  const exactMatch =
+    locals.some((b) => b.name === trimmed) ||
+    remotes.some((b) => b.name === trimmed) ||
+    tags.some((t) => t.name === trimmed);
+
+  if (trimmed && !exactMatch) {
+    sections.unshift(`
+      <div class="ref-group-label">Custom Ref / Commit</div>
+      <div class="ref-option" data-pick-which="${which}" data-pick-val="${esc(trimmed)}">
+        <span class="ref-option-name">Use "${esc(trimmed)}"</span>
+        <span class="ref-option-meta">Enter</span>
+      </div>
+    `);
+  }
+
+  return `
+    <div class="ref-popover" id="ref-popover">
+      <div class="ref-popover-head">
+        <input type="text" class="ref-popover-search" id="ref-popover-search" value="${esc(state.pickerQuery)}" placeholder="Filter branches or enter SHA..." />
+      </div>
+      <div class="ref-popover-list">
+        ${sections.join('') || '<div class="empty-state" style="padding:14px">No matching refs</div>'}
+      </div>
+    </div>
+  `;
+}
+
+const DIFF_MODE_OPTIONS: {
+  value: 'three-dot' | 'two-dot' | 'working';
+  label: string;
+  gitSyntax: string;
+  descEn: string;
+  descZh: string;
+}[] = [
+  {
+    value: 'three-dot',
+    label: 'PR Diff',
+    gitSyntax: 'base...head',
+    descEn: 'Changes introduced on Head since branching from Base (GitHub PR style)',
+    descZh: '仅对比 Head 相对共同祖先的新增改动（等同 GitHub PR）',
+  },
+  {
+    value: 'two-dot',
+    label: 'Direct Diff',
+    gitSyntax: 'base..head',
+    descEn: 'Direct tree comparison between the latest Base and Head snapshots',
+    descZh: '直接对比 Base 与 Head 两个分支最新快照的差异',
+  },
+  {
+    value: 'working',
+    label: 'Working Tree',
+    gitSyntax: 'base → working',
+    descEn: 'Compare Base against working tree (includes uncommitted & untracked files)',
+    descZh: '对比 Base 到当前工作区（含未提交、暂存与未跟踪文件）',
+  },
+];
+
+const CONTEXT_PRESETS: { value: number; label: string; hint: string }[] = [
+  { value: 3, label: '3 lines', hint: 'Git default' },
+  { value: 10, label: '10 lines', hint: 'Default+' },
+  { value: 20, label: '20 lines', hint: 'Wide' },
+  { value: 50, label: '50 lines', hint: 'Extra wide' },
+  { value: 99999, label: 'Full file', hint: 'No folding' },
+];
+
+function renderCtxPopoverHtml(): string {
+  if (state.openPicker !== 'ctx') return '';
+  const items = CONTEXT_PRESETS.map((p) => {
+    const active = state.contextLines === p.value ? 'active' : '';
+    const check = state.contextLines === p.value ? '✓ ' : '';
+    return `
+      <div class="ref-option ${active}" data-pick-ctx="${p.value}">
+        <span class="ref-option-name">${check}${esc(p.label)}</span>
+        <span class="ref-option-meta">${esc(p.hint)}</span>
+      </div>
+    `;
+  }).join('');
+
+  const customVal = state.contextLines >= 99999 ? '' : String(state.contextLines);
+  return `
+    <div class="ref-popover ref-popover-right ctx-popover" id="ctx-popover">
+      <div class="ref-popover-list" style="padding:4px;">
+        <div class="ref-group-label">Default Context Lines</div>
+        ${items}
+      </div>
+      <div class="ctx-custom-row">
+        <span class="field-label">Custom:</span>
+        <input type="text" id="ctx-custom-input" value="${esc(customVal)}" placeholder="e.g. 15" />
+        <button class="btn btn-primary" id="btn-ctx-apply">OK</button>
+      </div>
+    </div>
+  `;
+}
+
+function renderModePopoverHtml(): string {
+  if (state.openPicker !== 'mode') return '';
+  const items = DIFF_MODE_OPTIONS.map((opt) => {
+    const active = state.diffMode === opt.value ? 'active' : '';
+    const check = state.diffMode === opt.value ? '✓ ' : '';
+    const desc = state.isZh ? opt.descZh : opt.descEn;
+    return `
+      <div class="mode-option ${active}" data-pick-mode="${opt.value}">
+        <div class="mode-option-top">
+          <span class="mode-option-title">${check}${esc(opt.label)}</span>
+          <span class="mode-option-git">${esc(opt.gitSyntax)}</span>
+        </div>
+        <div class="mode-option-desc">${esc(desc)}</div>
+      </div>
+    `;
+  }).join('');
+
+  return `
+    <div class="ref-popover mode-popover" id="mode-popover">
+      <div class="ref-popover-list" style="padding:5px;">
+        ${items}
+      </div>
+    </div>
+  `;
+}
+
+function renderHeader() {
+  const el = document.getElementById('header');
+  if (!el) return;
+
+  const repoOptions = state.repos
+    .map((r) => {
+      const sel = r.path === state.selectedRepo ? 'selected' : '';
+      const dirty = r.dirtyCount > 0 ? ` *${r.dirtyCount}` : '';
+      return `<option value="${esc(r.path)}" ${sel}>${esc(r.parentLabel)} (${esc(r.branch)}${dirty})</option>`;
+    })
+    .join('');
+
+  const headDisplay =
+    state.diffMode === 'working' || state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
+  const activeModeObj =
+    DIFF_MODE_OPTIONS.find((o) => o.value === state.diffMode) || DIFF_MODE_OPTIONS[0];
+  const statsHtml = state.summary
+    ? `<span class="stats-pill">
+         <span>${state.summary.totalFiles} files</span>
+         <span class="stat-add">+${state.summary.totalAdditions}</span>
+         <span class="stat-del">-${state.summary.totalDeletions}</span>
+       </span>`
+    : '';
+
+  el.innerHTML = `
+    <div class="toolbar-row">
+      <button class="btn btn-icon ${state.sidebarOpen ? 'btn-active' : ''}" id="btn-sidebar" title="Toggle file sidebar">☰</button>
+      <select class="repo-select" id="repo-select" title="${esc(state.selectedRepo)}">
+        ${repoOptions || '<option value="">No Git repo detected</option>'}
+      </select>
+      <button class="btn btn-icon" id="btn-custom-path" title="Add repository / worktree path">+</button>
+      <button class="btn btn-icon" id="btn-refresh" title="Refresh diff">↻</button>
+      <div class="spacer"></div>
+      <button class="btn ${state.viewMode === 'unified' ? 'btn-active' : ''}" id="btn-unified">Unified</button>
+      <button class="btn ${state.viewMode === 'split' ? 'btn-active' : ''}" id="btn-split">Split</button>
+      <button class="btn ${state.ignoreWhitespace ? 'btn-active' : ''}" id="btn-ws" title="Ignore whitespace changes">-w</button>
+      <div class="ref-picker-wrap">
+        <button class="ref-trigger" id="btn-pick-ctx" title="Default unchanged context lines shown around changes">
+          <span class="ref-trigger-prefix">Ctx:</span>
+          <span class="ref-trigger-val">${state.contextLines >= 99999 ? 'Full' : state.contextLines}</span>
+          <span class="ref-trigger-caret">▾</span>
+        </button>
+        ${renderCtxPopoverHtml()}
+      </div>
+    </div>
+    <div class="toolbar-row">
+      <div class="ref-picker-wrap">
+        <button class="ref-trigger" id="btn-pick-base" title="Base ref: ${esc(state.baseRef)}">
+          <span class="ref-trigger-prefix">base:</span>
+          <span class="ref-trigger-val">${esc(state.baseRef || 'select')}</span>
+          <span class="ref-trigger-caret">▾</span>
+        </button>
+        ${renderRefPopoverHtml('base')}
+      </div>
+      <div class="ref-picker-wrap">
+        <button class="ref-trigger" id="btn-pick-mode" title="${esc(activeModeObj.label)} (${esc(activeModeObj.gitSyntax)})">
+          <span class="ref-trigger-val">${esc(activeModeObj.label)}</span>
+          <span class="ref-trigger-caret">▾</span>
+        </button>
+        ${renderModePopoverHtml()}
+      </div>
+      <div class="ref-picker-wrap">
+        <button class="ref-trigger" id="btn-pick-head" title="Head ref: ${esc(headDisplay)}">
+          <span class="ref-trigger-prefix">head:</span>
+          <span class="ref-trigger-val">${esc(headDisplay || 'select')}</span>
+          <span class="ref-trigger-caret">▾</span>
+        </button>
+        ${renderRefPopoverHtml('head')}
+      </div>
+      <button class="btn btn-icon" id="btn-swap" title="Swap Base and Head" ${state.diffMode === 'working' ? 'disabled' : ''}>⇄</button>
+      <div class="spacer"></div>
+      ${statsHtml}
+    </div>
+    <div class="custom-path-bar ${state.customPathOpen ? 'open' : ''}" id="custom-path-bar">
+      <input type="text" id="custom-path-input" placeholder="/path/to/your/repo-or-worktree" />
+      <button class="btn btn-primary" id="btn-add-path">Open</button>
+      <button class="btn" id="btn-cancel-path">Cancel</button>
+    </div>
+  `;
+
+  el.querySelector('#btn-sidebar')?.addEventListener('click', () => {
+    state.sidebarOpen = !state.sidebarOpen;
+    renderHeader();
+    renderSidebar();
+  });
+
+  el.querySelector('#repo-select')?.addEventListener('change', (ev) => {
+    const val = (ev.target as HTMLSelectElement).value;
+    if (val) selectRepo(val);
+  });
+
+  el.querySelector('#btn-custom-path')?.addEventListener('click', () => {
+    state.customPathOpen = !state.customPathOpen;
+    state.openPicker = null;
+    renderHeader();
+    if (state.customPathOpen) {
+      (document.getElementById('custom-path-input') as HTMLInputElement | null)?.focus();
+    }
+  });
+
+  el.querySelector('#btn-cancel-path')?.addEventListener('click', () => {
+    state.customPathOpen = false;
+    renderHeader();
+  });
+
+  const submitCustomPath = async () => {
+    const input = document.getElementById('custom-path-input') as HTMLInputElement | null;
+    const raw = input?.value.trim();
+    if (!raw) return;
+    try {
+      const res = await callTool<{ repos: RepoInfo[]; addedPath?: string; error?: string }>(
+        'app_list_repos',
+        { extraPath: raw }
+      );
+      if (res.error) {
+        state.error = res.error;
+        renderDiffPane();
+        return;
+      }
+      state.repos = res.repos;
+      state.customPathOpen = false;
+      if (res.addedPath) {
+        await selectRepo(res.addedPath);
+      } else {
+        renderHeader();
+      }
+    } catch (e) {
+      state.error = e instanceof Error ? e.message : String(e);
+      renderDiffPane();
+    }
+  };
+
+  el.querySelector('#btn-add-path')?.addEventListener('click', submitCustomPath);
+  el.querySelector('#custom-path-input')?.addEventListener('keydown', (ev) => {
+    if ((ev as KeyboardEvent).key === 'Enter') submitCustomPath();
+  });
+
+  el.querySelector('#btn-refresh')?.addEventListener('click', () => refreshDiff());
+
+  el.querySelector('#btn-unified')?.addEventListener('click', () => {
+    state.viewMode = 'unified';
+    renderHeader();
+    renderDiffPane();
+  });
+
+  el.querySelector('#btn-split')?.addEventListener('click', () => {
+    state.viewMode = 'split';
+    renderHeader();
+    renderDiffPane();
+  });
+
+  el.querySelector('#btn-ws')?.addEventListener('click', () => {
+    state.ignoreWhitespace = !state.ignoreWhitespace;
+    state.fileDiffCache.clear();
+    renderHeader();
+    if (state.selectedFile) loadFileDiff(state.selectedFile);
+  });
+
+  const togglePicker = (which: 'base' | 'head' | 'mode' | 'ctx', ev: Event) => {
+    ev.stopPropagation();
+    state.openPicker = state.openPicker === which ? null : which;
+    state.pickerQuery = '';
+    renderHeader();
+    if (state.openPicker === 'base' || state.openPicker === 'head') {
+      const inp = document.getElementById('ref-popover-search') as HTMLInputElement | null;
+      inp?.focus();
+    }
+  };
+
+  el.querySelector('#btn-pick-base')?.addEventListener('click', (ev) => togglePicker('base', ev));
+  el.querySelector('#btn-pick-mode')?.addEventListener('click', (ev) => togglePicker('mode', ev));
+  el.querySelector('#btn-pick-head')?.addEventListener('click', (ev) => togglePicker('head', ev));
+  el.querySelector('#btn-pick-ctx')?.addEventListener('click', (ev) => togglePicker('ctx', ev));
+
+  const applyContextLines = async (val: number) => {
+    const clamped = Math.max(0, Math.min(99999, Math.floor(val)));
+    state.contextLines = clamped;
+    state.openPicker = null;
+    state.fileDiffCache.clear();
+    renderHeader();
+    callTool('app_save_prefs', { contextLines: clamped }).catch(() => {});
+    if (state.selectedFile) await loadFileDiff(state.selectedFile);
+    showToast(clamped >= 99999 ? 'Context: Full file' : `Context: ${clamped} lines`);
+  };
+
+  el.querySelectorAll('[data-pick-ctx]').forEach((opt) => {
+    opt.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const raw = parseInt(opt.getAttribute('data-pick-ctx') || '', 10);
+      if (!Number.isNaN(raw)) applyContextLines(raw);
+    });
+  });
+
+  const ctxCustomInput = el.querySelector('#ctx-custom-input') as HTMLInputElement | null;
+  ctxCustomInput?.addEventListener('click', (ev) => ev.stopPropagation());
+  el.querySelector('#ctx-popover')?.addEventListener('click', (ev) => ev.stopPropagation());
+  const submitCustomCtx = () => {
+    if (!ctxCustomInput) return;
+    const v = parseInt(ctxCustomInput.value.trim(), 10);
+    if (!Number.isNaN(v) && v >= 0) applyContextLines(v);
+  };
+  el.querySelector('#btn-ctx-apply')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    submitCustomCtx();
+  });
+  ctxCustomInput?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') submitCustomCtx();
+    if (ev.key === 'Escape') {
+      state.openPicker = null;
+      renderHeader();
+    }
+  });
+
+  el.querySelectorAll('.mode-option').forEach((opt) => {
+    opt.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const val = opt.getAttribute('data-pick-mode') as 'three-dot' | 'two-dot' | 'working' | null;
+      if (!val) return;
+      state.openPicker = null;
+      state.diffMode = val;
+      if (state.diffMode === 'working') {
+        state.headRef = WORKING_REF;
+      } else if (state.headRef === WORKING_REF) {
+        state.headRef = state.refs?.currentBranch || 'HEAD';
+      }
+      refreshDiff();
+    });
+  });
+
+  const applyPick = (which: 'base' | 'head', val: string) => {
+    state.openPicker = null;
+    state.pickerQuery = '';
+    if (which === 'base') {
+      state.baseRef = val;
+    } else {
+      state.headRef = val;
+      if (val === WORKING_REF) {
+        state.diffMode = 'working';
+      } else if (state.diffMode === 'working') {
+        state.diffMode = 'three-dot';
+      }
+    }
+    refreshDiff();
+  };
+
+  const popSearch = el.querySelector('#ref-popover-search') as HTMLInputElement | null;
+  popSearch?.addEventListener('click', (ev) => ev.stopPropagation());
+  popSearch?.addEventListener('input', () => {
+    state.pickerQuery = popSearch.value;
+    const pos = popSearch.selectionStart;
+    renderHeader();
+    const nextInp = document.getElementById('ref-popover-search') as HTMLInputElement | null;
+    if (nextInp) {
+      nextInp.focus();
+      if (pos !== null) nextInp.setSelectionRange(pos, pos);
+    }
+  });
+  popSearch?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      state.openPicker = null;
+      renderHeader();
+    } else if (ev.key === 'Enter' && (state.openPicker === 'base' || state.openPicker === 'head')) {
+      const firstOpt = el.querySelector('.ref-option');
+      const val = firstOpt?.getAttribute('data-pick-val') || popSearch.value.trim();
+      if (val) applyPick(state.openPicker, val);
+    }
+  });
+
+  el.querySelectorAll('.ref-option').forEach((opt) => {
+    opt.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const which = opt.getAttribute('data-pick-which') as 'base' | 'head';
+      const val = opt.getAttribute('data-pick-val');
+      if (which && val) applyPick(which, val);
+    });
+  });
+
+  el.querySelector('#btn-swap')?.addEventListener('click', () => {
+    if (state.diffMode === 'working') return;
+    const tmp = state.baseRef;
+    state.baseRef = state.headRef;
+    state.headRef = tmp;
+    refreshDiff();
+  });
+}
+
+interface TreeNode {
+  name: string;
+  fullPath: string;
+  dirs: Map<string, TreeNode>;
+  files: FileSummary[];
+}
+
+function buildFileTree(files: FileSummary[]): TreeNode {
+  const root: TreeNode = { name: '', fullPath: '', dirs: new Map(), files: [] };
+  for (const f of files) {
+    const parts = f.filePath.split('/');
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      let next = cur.dirs.get(seg);
+      if (!next) {
+        next = {
+          name: seg,
+          fullPath: cur.fullPath ? `${cur.fullPath}/${seg}` : seg,
+          dirs: new Map(),
+          files: [],
+        };
+        cur.dirs.set(seg, next);
+      }
+      cur = next;
+    }
+    cur.files.push(f);
+  }
+  return root;
+}
+
+// Compact single-child directory chains (VS Code / GitHub PR style)
+function compactTreeNode(node: TreeNode): TreeNode {
+  const compactedDirs = new Map<string, TreeNode>();
+  for (const [, child] of node.dirs.entries()) {
+    let cur = child;
+    let label = cur.name;
+    while (cur.files.length === 0 && cur.dirs.size === 1) {
+      const onlyChild = Array.from(cur.dirs.values())[0];
+      label = `${label}/${onlyChild.name}`;
+      cur = onlyChild;
+    }
+    const sub = compactTreeNode(cur);
+    sub.name = label;
+    compactedDirs.set(sub.fullPath, sub);
+  }
+  return {
+    name: node.name,
+    fullPath: node.fullPath,
+    dirs: compactedDirs,
+    files: node.files,
+  };
+}
+
+function collectAllDirPaths(node: TreeNode, out: string[] = []): string[] {
+  for (const dir of node.dirs.values()) {
+    out.push(dir.fullPath);
+    collectAllDirPaths(dir, out);
+  }
+  return out;
+}
+
+function countTreeComments(node: TreeNode, cmtCounts: Map<string, number>): number {
+  let total = 0;
+  for (const f of node.files) total += cmtCounts.get(f.filePath) || 0;
+  for (const d of node.dirs.values()) total += countTreeComments(d, cmtCounts);
+  return total;
+}
+
+function renderFileRowHtml(
+  f: FileSummary,
+  cmtCounts: Map<string, number>,
+  options: { showDir: boolean; indentPx?: number }
+): string {
+  const idx = f.filePath.lastIndexOf('/');
+  const name = idx >= 0 ? f.filePath.slice(idx + 1) : f.filePath;
+  const dir = idx >= 0 ? f.filePath.slice(0, idx) : '';
+  const active = f.filePath === state.selectedFile ? 'active' : '';
+  const viewed = state.viewedFiles.has(f.filePath) ? 'viewed' : '';
+  const cnt = cmtCounts.get(f.filePath) || 0;
+  const badge = cnt > 0 ? `<span class="comment-badge">${cnt}</span>` : '';
+  const statText = f.isBinary
+    ? `<span style="color:var(--text-tertiary)">bin</span>`
+    : `${f.additions > 0 ? `<span class="stat-add">+${f.additions}</span>` : ''}${
+        f.deletions > 0 ? `<span class="stat-del">-${f.deletions}</span>` : ''
+      }`;
+  const padStyle = options.indentPx ? `style="padding-left:${options.indentPx}px"` : '';
+  const extraCls = options.showDir ? '' : 'tree-file-item';
+
+  return `
+    <div class="file-item ${extraCls} ${active} ${viewed}" ${padStyle} data-file="${esc(f.filePath)}" title="${esc(f.filePath)}">
+      <span class="status-badge status-${f.status}">${f.status}</span>
+      <div class="file-name-wrap">
+        <span class="file-name">${esc(name)}</span>
+        ${options.showDir && dir ? `<span class="file-dir">${esc(dir)}</span>` : ''}
+      </div>
+      <div class="file-item-right">
+        ${badge}
+        ${statText}
+      </div>
+    </div>
+  `;
+}
+
+function renderTreeNodesHtml(
+  node: TreeNode,
+  depth: number,
+  cmtCounts: Map<string, number>,
+  forceExpand: boolean
+): string {
+  let html = '';
+  const sortedDirs = Array.from(node.dirs.values()).sort((a, b) => a.name.localeCompare(b.name));
+  const sortedFiles = [...node.files].sort((a, b) => a.filePath.localeCompare(b.filePath));
+
+  for (const dir of sortedDirs) {
+    const collapsed = !forceExpand && state.collapsedDirs.has(dir.fullPath);
+    const indentPx = 6 + depth * 12;
+    const dirComments = collapsed ? countTreeComments(dir, cmtCounts) : 0;
+    const badge = dirComments > 0 ? `<span class="comment-badge">${dirComments}</span>` : '';
+    html += `
+      <div class="tree-folder" style="padding-left:${indentPx}px" data-dir="${esc(dir.fullPath)}" title="${esc(dir.fullPath)}">
+        <span class="tree-chevron">${collapsed ? '▸' : '▾'}</span>
+        <span class="tree-folder-icon">📁</span>
+        <span class="tree-folder-name">${esc(dir.name)}</span>
+        ${badge}
+      </div>
+    `;
+    if (!collapsed) {
+      html += renderTreeNodesHtml(dir, depth + 1, cmtCounts, forceExpand);
+    }
+  }
+
+  const fileIndentPx = 7 + depth * 12;
+  for (const f of sortedFiles) {
+    html += renderFileRowHtml(f, cmtCounts, { showDir: false, indentPx: fileIndentPx });
+  }
+  return html;
+}
+
+function renderSidebar() {
+  const el = document.getElementById('sidebar');
+  if (!el) return;
+  el.classList.toggle('collapsed', !state.sidebarOpen);
+  if (!state.sidebarOpen) return;
+
+  const files = state.summary?.files || [];
+  const q = state.fileFilter.trim().toLowerCase();
+  const filtered = q ? files.filter((f) => f.filePath.toLowerCase().includes(q)) : files;
+
+  const cmtCounts = new Map<string, number>();
+  for (const c of state.comments) {
+    if (c.status !== 'sent') {
+      cmtCounts.set(c.filePath, (cmtCounts.get(c.filePath) || 0) + 1);
+    }
+  }
+
+  const viewedCount = files.filter((f) => state.viewedFiles.has(f.filePath)).length;
+
+  let itemsHtml = '';
+  let allDirPaths: string[] = [];
+  if (filtered.length > 0) {
+    if (state.fileViewMode === 'tree') {
+      const tree = compactTreeNode(buildFileTree(filtered));
+      allDirPaths = collectAllDirPaths(tree);
+      itemsHtml = renderTreeNodesHtml(tree, 0, cmtCounts, q.length > 0);
+    } else {
+      itemsHtml = filtered
+        .map((f) => renderFileRowHtml(f, cmtCounts, { showDir: true }))
+        .join('');
+    }
+  }
+
+  const allCollapsed =
+    allDirPaths.length > 0 && allDirPaths.every((p) => state.collapsedDirs.has(p));
+
+  el.innerHTML = `
+    <div class="sidebar-top">
+      <div class="sidebar-search-row">
+        <input type="text" class="sidebar-search" id="file-filter" value="${esc(state.fileFilter)}" placeholder="Filter files (${files.length})..." />
+        <div class="view-seg" title="Switch file list layout">
+          <button id="btn-files-tree" class="${state.fileViewMode === 'tree' ? 'active' : ''}" title="Directory tree view">Tree</button>
+          <button id="btn-files-list" class="${state.fileViewMode === 'list' ? 'active' : ''}" title="Flat list view">List</button>
+        </div>
+      </div>
+      <div class="sidebar-meta">
+        <span>${filtered.length} / ${files.length} files</span>
+        <span>
+          ${
+            state.fileViewMode === 'tree' && allDirPaths.length > 0
+              ? `<button class="link-btn" id="btn-toggle-all-dirs">${allCollapsed ? 'Expand all' : 'Collapse all'}</button> · `
+              : ''
+          }${viewedCount} viewed
+        </span>
+      </div>
+    </div>
+    <div class="file-list" id="file-list">
+      ${itemsHtml || '<div class="empty-state">No matching files</div>'}
+    </div>
+  `;
+
+  const filterInput = el.querySelector('#file-filter') as HTMLInputElement | null;
+  filterInput?.addEventListener('input', () => {
+    state.fileFilter = filterInput.value;
+    const pos = filterInput.selectionStart;
+    renderSidebar();
+    const nextInput = document.getElementById('file-filter') as HTMLInputElement | null;
+    if (nextInput) {
+      nextInput.focus();
+      if (pos !== null) nextInput.setSelectionRange(pos, pos);
+    }
+  });
+
+  el.querySelector('#btn-files-tree')?.addEventListener('click', () => {
+    state.fileViewMode = 'tree';
+    renderSidebar();
+  });
+
+  el.querySelector('#btn-files-list')?.addEventListener('click', () => {
+    state.fileViewMode = 'list';
+    renderSidebar();
+  });
+
+  el.querySelector('#btn-toggle-all-dirs')?.addEventListener('click', () => {
+    if (allCollapsed) {
+      state.collapsedDirs.clear();
+    } else {
+      for (const p of allDirPaths) state.collapsedDirs.add(p);
+    }
+    renderSidebar();
+  });
+
+  el.querySelectorAll('.tree-folder').forEach((node) => {
+    node.addEventListener('click', () => {
+      const dirPath = node.getAttribute('data-dir');
+      if (!dirPath) return;
+      if (state.collapsedDirs.has(dirPath)) state.collapsedDirs.delete(dirPath);
+      else state.collapsedDirs.add(dirPath);
+      renderSidebar();
+    });
+  });
+
+  el.querySelectorAll('.file-item').forEach((node) => {
+    node.addEventListener('click', () => {
+      const fp = node.getAttribute('data-file');
+      if (!fp) return;
+      state.selectedFile = fp;
+      state.draft = null;
+      if (window.innerWidth <= 620) {
+        state.sidebarOpen = false;
+        renderHeader();
+      }
+      renderSidebar();
+      loadFileDiff(fp);
+    });
+  });
+}
+
+function isLineInDraft(filePath: string, side: 'new' | 'old', lineNum: number | null): boolean {
+  if (!state.draft || lineNum === null) return false;
+  return (
+    state.draft.filePath === filePath &&
+    state.draft.side === side &&
+    lineNum >= state.draft.startLine &&
+    lineNum <= state.draft.endLine
+  );
+}
+
+function renderInlineCommentsHtml(
+  filePath: string,
+  side: 'new' | 'old',
+  lineNum: number | null,
+  colSpan: number
+): string {
+  if (lineNum === null) return '';
+  const matching = state.comments.filter(
+    (c) => c.filePath === filePath && c.side === side && c.endLine === lineNum
+  );
+  const showDraft =
+    state.draft &&
+    state.draft.filePath === filePath &&
+    state.draft.side === side &&
+    state.draft.endLine === lineNum;
+
+  if (matching.length === 0 && !showDraft) return '';
+
+  let html = '';
+  for (const c of matching) {
+    if (state.draft?.editingId === c.id) continue;
+    const range = c.startLine === c.endLine ? `L${c.startLine}` : `L${c.startLine}-L${c.endLine}`;
+    const sideLabel = c.side === 'old' ? ' (base)' : '';
+    html += `
+      <tr class="comment-row" data-comment-id="${esc(c.id)}">
+        <td colspan="${colSpan}">
+          <div class="comment-card ${c.status === 'sent' ? 'sent' : ''}">
+            <div class="comment-card-header">
+              <span class="comment-line-tag">${range}${sideLabel}</span>
+              ${c.status === 'sent' ? '<span class="sent-tag">Sent</span>' : ''}
+              <div class="spacer"></div>
+              <button class="btn btn-edit-cmt" data-id="${esc(c.id)}">Edit</button>
+              <button class="btn btn-danger btn-del-cmt" data-id="${esc(c.id)}">Delete</button>
+            </div>
+            <div class="comment-body">${esc(c.body)}</div>
+          </div>
+        </td>
+      </tr>
+    `;
+  }
+
+  if (showDraft && state.draft) {
+    const d = state.draft;
+    const range = d.startLine === d.endLine ? `L${d.startLine}` : `L${d.startLine}-L${d.endLine}`;
+    const sideLabel = d.side === 'old' ? ' (base/deleted)' : '';
+    html += `
+      <tr class="comment-row">
+        <td colspan="${colSpan}">
+          <div class="comment-card comment-editor">
+            <div class="comment-card-header">
+              <span class="comment-line-tag">${range}${sideLabel}</span>
+              <span class="hint-text">Shift+click another line number to expand range</span>
+            </div>
+            <textarea id="draft-textarea" placeholder="Write your review comment or change request...">${esc(
+              d.initialBody || ''
+            )}</textarea>
+            <div class="comment-editor-actions">
+              <span class="hint-text">⌘/Ctrl + Enter to save · Esc to cancel</span>
+              <div style="display:flex;gap:6px;">
+                <button class="btn" id="btn-cancel-draft">Cancel</button>
+                <button class="btn btn-primary" id="btn-save-draft">${
+                  d.editingId ? 'Update' : 'Add Comment'
+                }</button>
+              </div>
+            </div>
+          </div>
+        </td>
+      </tr>
+    `;
+  }
+
+  return html;
+}
+
+function buildHunkSeparatorRow(
+  diff: FileDiff,
+  hIdx: number,
+  colSpan: number
+): string {
+  const hunk = diff.hunks[hIdx];
+  const prev = hIdx > 0 ? diff.hunks[hIdx - 1] : null;
+  const hiddenBefore =
+    diff.status === 'D'
+      ? hunk.oldStart - 1 - (prev ? prev.oldStart + prev.oldLines - 1 : 0)
+      : hunk.newStart - 1 - (prev ? prev.newStart + prev.newLines - 1 : 0);
+
+  // If no hidden lines exist above this hunk (adjacent hunks merged or starts at line 1), omit header completely
+  if (hiddenBefore <= 0) return '';
+
+  const actions: string[] = [];
+  if (diff.status !== 'D') {
+    if (hiddenBefore > 20) {
+      actions.push(
+        `<button class="expand-btn" data-expand="before" data-hidx="${hIdx}" data-count="20">↑ +20 lines</button>`
+      );
+    }
+    actions.push(
+      `<button class="expand-btn" data-expand="before" data-hidx="${hIdx}" data-count="${hiddenBefore}">Expand all (${hiddenBefore})</button>`
+    );
+  }
+
+  return `
+    <tr class="hunk-row">
+      <td colspan="${colSpan}">
+        <div class="hunk-bar">
+          <span>${esc(hunk.header)}</span>
+          <div class="hunk-actions">${actions.join('')}</div>
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
+function buildTrailingExpandRow(diff: FileDiff, colSpan: number): string {
+  if (diff.hunks.length === 0 || diff.totalNewLines <= 0 || diff.status === 'D') return '';
+  const last = diff.hunks[diff.hunks.length - 1];
+  const hiddenAfter = diff.totalNewLines - (last.newStart + last.newLines - 1);
+  if (hiddenAfter <= 0) return '';
+
+  const hIdx = diff.hunks.length - 1;
+  const actions: string[] = [];
+  if (hiddenAfter > 20) {
+    actions.push(
+      `<button class="expand-btn" data-expand="after" data-hidx="${hIdx}" data-count="20">↓ +20 lines</button>`
+    );
+  }
+  actions.push(
+    `<button class="expand-btn" data-expand="after" data-hidx="${hIdx}" data-count="${hiddenAfter}">Expand all (${hiddenAfter})</button>`
+  );
+
+  return `
+    <tr class="hunk-row">
+      <td colspan="${colSpan}">
+        <div class="hunk-bar">
+          <span>${hiddenAfter} hidden lines below</span>
+          <div class="hunk-actions">${actions.join('')}</div>
+        </div>
+      </td>
+    </tr>
+  `;
+}
+
+function buildUnifiedRows(diff: FileDiff): string {
+  const rows: string[] = [];
+
+  for (let hIdx = 0; hIdx < diff.hunks.length; hIdx++) {
+    const hunk = diff.hunks[hIdx];
+    const sepRow = buildHunkSeparatorRow(diff, hIdx, 4);
+    if (sepRow) rows.push(sepRow);
+
+    // Precompute intra-line word diff for paired 1-to-1 del/add lines
+    const wordHtmlMap = new Map<number, string>();
+    for (let i = 0; i < hunk.lines.length; i++) {
+      if (hunk.lines[i].type === 'del') {
+        let dEnd = i;
+        while (dEnd < hunk.lines.length && hunk.lines[dEnd].type === 'del') dEnd++;
+        let aEnd = dEnd;
+        while (aEnd < hunk.lines.length && hunk.lines[aEnd].type === 'add') aEnd++;
+        const dCount = dEnd - i;
+        const aCount = aEnd - dEnd;
+        const pairs = Math.min(dCount, aCount);
+        for (let k = 0; k < pairs; k++) {
+          const wh = computeWordHighlight(hunk.lines[i + k].content, hunk.lines[dEnd + k].content);
+          if (wh) {
+            wordHtmlMap.set(i + k, wh.oldHtml);
+            wordHtmlMap.set(dEnd + k, wh.newHtml);
+          }
+        }
+        i = aEnd - 1;
+      }
+    }
+
+    for (let i = 0; i < hunk.lines.length; i++) {
+      const ln = hunk.lines[i];
+      const cls = ln.type === 'add' ? 'line-add' : ln.type === 'del' ? 'line-del' : '';
+      const sign = ln.type === 'add' ? '+' : ln.type === 'del' ? '-' : ' ';
+      const side: 'new' | 'old' = ln.type === 'del' ? 'old' : 'new';
+      const targetLine = side === 'old' ? ln.oldLine : ln.newLine;
+      const selected = isLineInDraft(diff.filePath, side, targetLine) ? 'selected' : '';
+      const codeHtml = wordHtmlMap.get(i) ?? highlightCode(ln.content, diff.filePath);
+
+      rows.push(`
+        <tr class="diff-row ${cls} ${selected}" data-side="${side}" data-line="${targetLine ?? ''}">
+          <td class="num-cell" data-side="old" data-line="${ln.oldLine ?? ''}">${ln.oldLine ?? ''}</td>
+          <td class="num-cell" data-side="new" data-line="${ln.newLine ?? ''}">${ln.newLine ?? ''}</td>
+          <td class="act-cell">
+            ${
+              targetLine !== null
+                ? `<button class="add-cmt-btn" data-side="${side}" data-line="${targetLine}" title="Add comment on L${targetLine}">+</button>`
+                : ''
+            }
+          </td>
+          <td class="code-cell"><span class="diff-sign">${sign}</span>${codeHtml}</td>
+        </tr>
+      `);
+
+      // Render comments attached to this line
+      if (ln.newLine !== null) {
+        rows.push(renderInlineCommentsHtml(diff.filePath, 'new', ln.newLine, 4));
+      }
+      if (ln.type === 'del' && ln.oldLine !== null) {
+        rows.push(renderInlineCommentsHtml(diff.filePath, 'old', ln.oldLine, 4));
+      }
+    }
+  }
+
+  const trailRow = buildTrailingExpandRow(diff, 4);
+  if (trailRow) rows.push(trailRow);
+
+  return `
+    <table class="diff-table unified">
+      <colgroup>
+        <col class="col-num" />
+        <col class="col-num" />
+        <col class="col-act" />
+        <col class="col-code" />
+      </colgroup>
+      <tbody>${rows.join('')}</tbody>
+    </table>
+  `;
+}
+
+function buildSplitRows(diff: FileDiff): string {
+  const rows: string[] = [];
+
+  for (let hIdx = 0; hIdx < diff.hunks.length; hIdx++) {
+    const hunk = diff.hunks[hIdx];
+    const sepRow = buildHunkSeparatorRow(diff, hIdx, 6);
+    if (sepRow) rows.push(sepRow);
+
+    for (let i = 0; i < hunk.lines.length; ) {
+      const cur = hunk.lines[i];
+      if (cur.type === 'context') {
+        const selNew = isLineInDraft(diff.filePath, 'new', cur.newLine);
+        const selOld = isLineInDraft(diff.filePath, 'old', cur.oldLine);
+        const codeHtml = highlightCode(cur.content, diff.filePath);
+        rows.push(`
+          <tr class="diff-row">
+            <td class="num-cell ${selOld ? 'cell-selected' : ''}" data-side="old" data-line="${cur.oldLine ?? ''}">${cur.oldLine ?? ''}</td>
+            <td class="act-cell ${selOld ? 'cell-selected' : ''}">
+              ${cur.oldLine !== null ? `<button class="add-cmt-btn" data-side="old" data-line="${cur.oldLine}">+</button>` : ''}
+            </td>
+            <td class="code-cell split-divider ${selOld ? 'cell-selected' : ''}">${codeHtml}</td>
+            <td class="num-cell ${selNew ? 'cell-selected' : ''}" data-side="new" data-line="${cur.newLine ?? ''}">${cur.newLine ?? ''}</td>
+            <td class="act-cell ${selNew ? 'cell-selected' : ''}">
+              ${cur.newLine !== null ? `<button class="add-cmt-btn" data-side="new" data-line="${cur.newLine}">+</button>` : ''}
+            </td>
+            <td class="code-cell ${selNew ? 'cell-selected' : ''}">${codeHtml}</td>
+          </tr>
+        `);
+        if (cur.oldLine !== null) rows.push(renderInlineCommentsHtml(diff.filePath, 'old', cur.oldLine, 6));
+        if (cur.newLine !== null) rows.push(renderInlineCommentsHtml(diff.filePath, 'new', cur.newLine, 6));
+        i++;
+      } else {
+        const dels: DiffLine[] = [];
+        const adds: DiffLine[] = [];
+        while (i < hunk.lines.length && hunk.lines[i].type === 'del') dels.push(hunk.lines[i++]);
+        while (i < hunk.lines.length && hunk.lines[i].type === 'add') adds.push(hunk.lines[i++]);
+        const maxLen = Math.max(dels.length, adds.length);
+        for (let k = 0; k < maxLen; k++) {
+          const d = dels[k] || null;
+          const a = adds[k] || null;
+          const wh = d && a ? computeWordHighlight(d.content, a.content) : null;
+          const leftHtml = d ? (wh ? wh.oldHtml : highlightCode(d.content, diff.filePath)) : '';
+          const rightHtml = a ? (wh ? wh.newHtml : highlightCode(a.content, diff.filePath)) : '';
+          const selOld = d ? isLineInDraft(diff.filePath, 'old', d.oldLine) : false;
+          const selNew = a ? isLineInDraft(diff.filePath, 'new', a.newLine) : false;
+
+          rows.push(`
+            <tr class="diff-row">
+              <td class="num-cell ${d ? 'num-del' : ''} ${selOld ? 'cell-selected' : ''}" data-side="old" data-line="${d?.oldLine ?? ''}">${d?.oldLine ?? ''}</td>
+              <td class="act-cell ${d ? 'cell-del' : ''} ${selOld ? 'cell-selected' : ''}">
+                ${d && d.oldLine !== null ? `<button class="add-cmt-btn" data-side="old" data-line="${d.oldLine}">+</button>` : ''}
+              </td>
+              <td class="code-cell split-divider ${d ? 'cell-del' : ''} ${selOld ? 'cell-selected' : ''}">${leftHtml}</td>
+              <td class="num-cell ${a ? 'num-add' : ''} ${selNew ? 'cell-selected' : ''}" data-side="new" data-line="${a?.newLine ?? ''}">${a?.newLine ?? ''}</td>
+              <td class="act-cell ${a ? 'cell-add' : ''} ${selNew ? 'cell-selected' : ''}">
+                ${a && a.newLine !== null ? `<button class="add-cmt-btn" data-side="new" data-line="${a.newLine}">+</button>` : ''}
+              </td>
+              <td class="code-cell ${a ? 'cell-add' : ''} ${selNew ? 'cell-selected' : ''}">${rightHtml}</td>
+            </tr>
+          `);
+          if (d?.oldLine != null) rows.push(renderInlineCommentsHtml(diff.filePath, 'old', d.oldLine, 6));
+          if (a?.newLine != null) rows.push(renderInlineCommentsHtml(diff.filePath, 'new', a.newLine, 6));
+        }
+      }
+    }
+  }
+
+  const trailRow = buildTrailingExpandRow(diff, 6);
+  if (trailRow) rows.push(trailRow);
+
+  return `
+    <table class="diff-table split">
+      <colgroup>
+        <col class="col-num" />
+        <col class="col-act" />
+        <col class="col-code" />
+        <col class="col-num" />
+        <col class="col-act" />
+        <col class="col-code" />
+      </colgroup>
+      <tbody>${rows.join('')}</tbody>
+    </table>
+  `;
+}
+
+function renderDiffPane() {
+  const el = document.getElementById('diff-pane');
+  if (!el) return;
+
+  if (state.error) {
+    el.innerHTML = `<div class="error-banner">${esc(state.error)}</div>`;
+    return;
+  }
+
+  if (state.loadingSummary) {
+    el.innerHTML = `<div class="empty-state"><h3>Loading branch diff...</h3><p>Running git diff for ${esc(state.baseRef)} → ${esc(state.headRef)}</p></div>`;
+    return;
+  }
+
+  if (!state.summary) {
+    el.innerHTML = `<div class="empty-state"><h3>Select a repository and branches to compare</h3><p>Pick any worktree and base/head ref above.</p></div>`;
+    return;
+  }
+
+  if (state.summary.files.length === 0) {
+    el.innerHTML = `<div class="empty-state"><h3>No differences found</h3><p><code>${esc(state.baseRef)}</code> and <code>${esc(state.headRef === WORKING_REF ? 'Working Tree' : state.headRef)}</code> have no file changes.</p></div>`;
+    return;
+  }
+
+  const fileInfo = state.summary.files.find((f) => f.filePath === state.selectedFile);
+  if (!fileInfo) {
+    el.innerHTML = `<div class="empty-state"><h3>Select a file from the sidebar</h3></div>`;
+    return;
+  }
+
+  const fileIdx = state.summary.files.findIndex((f) => f.filePath === state.selectedFile);
+  const prevFile = fileIdx > 0 ? state.summary.files[fileIdx - 1] : null;
+  const nextFile =
+    fileIdx >= 0 && fileIdx < state.summary.files.length - 1
+      ? state.summary.files[fileIdx + 1]
+      : null;
+
+  const diff = state.fileDiffCache.get(diffCacheKey(fileInfo.filePath));
+  const viewedChecked = state.viewedFiles.has(fileInfo.filePath) ? 'checked' : '';
+  const renameLabel = fileInfo.oldPath ? `${fileInfo.oldPath} → ` : '';
+
+  let bodyHtml = '';
+  if (state.loadingFile || !diff) {
+    bodyHtml = `<div class="empty-state">Loading diff for <code>${esc(fileInfo.filePath)}</code>...</div>`;
+  } else if (diff.error) {
+    bodyHtml = `<div class="error-banner">${esc(diff.error)}</div>`;
+  } else if (diff.isBinary) {
+    bodyHtml = `<div class="empty-state"><h3>Binary file</h3><p>Diff preview is not available for binary files.</p></div>`;
+  } else if (diff.tooLarge) {
+    bodyHtml = `<div class="empty-state"><h3>File too large</h3><p>Skipped inline preview for files larger than 1.5 MB.</p></div>`;
+  } else if (diff.hunks.length === 0) {
+    bodyHtml = `<div class="empty-state"><p>No textual changes (mode/rename/whitespace only).</p></div>`;
+  } else {
+    const diffTable = state.viewMode === 'split' ? buildSplitRows(diff) : buildUnifiedRows(diff);
+    const truncBanner = diff.truncated
+      ? `<div class="truncated-banner">${
+          state.isZh
+            ? '单文件 diff 过长，已仅渲染前 8,000 行。可点击右上角 ↗ Open 查看完整文件。'
+            : 'Large diff truncated to the first 8,000 lines. Click ↗ Open to inspect the full file.'
+        }</div>`
+      : '';
+    bodyHtml = diffTable + truncBanner;
+  }
+
+  const scrollEl = el.querySelector('.diff-scroll');
+  const prevScrollTop = scrollEl ? scrollEl.scrollTop : 0;
+
+  el.innerHTML = `
+    <div class="file-header">
+      <span class="status-badge status-${fileInfo.status}">${fileInfo.status}</span>
+      <span class="file-header-path">${esc(renameLabel + fileInfo.filePath)}</span>
+      <span class="stat-add">+${fileInfo.additions}</span>
+      <span class="stat-del">-${fileInfo.deletions}</span>
+      <label class="viewed-toggle">
+        <input type="checkbox" id="chk-viewed" ${viewedChecked} /> Viewed
+      </label>
+      <button class="btn" id="btn-open-file" title="Open file in Antigravity side pane">↗ Open</button>
+      <button class="btn btn-icon" id="btn-prev-file" ${prevFile ? '' : 'disabled'} title="Previous file">‹</button>
+      <button class="btn btn-icon" id="btn-next-file" ${nextFile ? '' : 'disabled'} title="Next file">›</button>
+    </div>
+    <div class="diff-scroll" id="diff-scroll">
+      ${bodyHtml}
+      <div class="file-footer-nav">
+        <button class="btn" id="btn-footer-prev" ${prevFile ? '' : 'disabled'}>← ${prevFile ? esc(prevFile.filePath.split('/').pop() || '') : 'Prev'}</button>
+        <span class="hint-text">File ${fileIdx + 1} of ${state.summary.files.length} · Click + or line number to comment (Shift+click for range)</span>
+        <button class="btn btn-primary" id="btn-footer-next" ${nextFile ? '' : 'disabled'}>${nextFile ? `Mark Viewed & Next →` : 'Last File'}</button>
+      </div>
+    </div>
+  `;
+
+  const newScrollEl = el.querySelector('#diff-scroll');
+  if (newScrollEl && prevScrollTop > 0 && !state.loadingFile) {
+    newScrollEl.scrollTop = prevScrollTop;
+  }
+
+  el.querySelector('#chk-viewed')?.addEventListener('change', () => {
+    toggleFileViewed(fileInfo.filePath);
+  });
+
+  el.querySelector('#btn-open-file')?.addEventListener('click', () => {
+    if (diff?.absPath) openFileInAntigravity(diff.absPath);
+  });
+
+  const goFile = (fp?: string) => {
+    if (!fp) return;
+    state.selectedFile = fp;
+    state.draft = null;
+    renderSidebar();
+    loadFileDiff(fp);
+  };
+
+  el.querySelector('#btn-prev-file')?.addEventListener('click', () => goFile(prevFile?.filePath));
+  el.querySelector('#btn-next-file')?.addEventListener('click', () => goFile(nextFile?.filePath));
+  el.querySelector('#btn-footer-prev')?.addEventListener('click', () => goFile(prevFile?.filePath));
+  el.querySelector('#btn-footer-next')?.addEventListener('click', async () => {
+    if (!state.viewedFiles.has(fileInfo.filePath)) {
+      await toggleFileViewed(fileInfo.filePath);
+    }
+    goFile(nextFile?.filePath);
+  });
+
+  // Expand context buttons
+  el.querySelectorAll('.expand-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const dir = btn.getAttribute('data-expand') as 'before' | 'after';
+      const hIdx = parseInt(btn.getAttribute('data-hidx') || '0', 10);
+      const cnt = parseInt(btn.getAttribute('data-count') || '20', 10);
+      expandGap(fileInfo.filePath, hIdx, dir, cnt);
+    });
+  });
+
+  // Line / range comment selection
+  const openDraftAt = (side: 'new' | 'old', lineNum: number, shiftKey: boolean) => {
+    if (
+      shiftKey &&
+      state.draft &&
+      state.draft.filePath === fileInfo.filePath &&
+      state.draft.side === side
+    ) {
+      const start = Math.min(state.draft.startLine, lineNum);
+      const end = Math.max(state.draft.endLine, lineNum);
+      const existingText =
+        (document.getElementById('draft-textarea') as HTMLTextAreaElement | null)?.value ??
+        state.draft.initialBody ??
+        '';
+      state.draft = { ...state.draft, startLine: start, endLine: end, initialBody: existingText };
+    } else {
+      state.draft = {
+        filePath: fileInfo.filePath,
+        side,
+        startLine: lineNum,
+        endLine: lineNum,
+      };
+    }
+    renderDiffPane();
+    const ta = document.getElementById('draft-textarea') as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      ta.scrollIntoView({ block: 'nearest' });
+    }
+  };
+
+  el.querySelectorAll('.add-cmt-btn').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const side = (btn.getAttribute('data-side') as 'new' | 'old') || 'new';
+      const lineNum = parseInt(btn.getAttribute('data-line') || '', 10);
+      if (!Number.isNaN(lineNum)) openDraftAt(side, lineNum, (ev as MouseEvent).shiftKey);
+    });
+  });
+
+  el.querySelectorAll('.num-cell').forEach((cell) => {
+    cell.addEventListener('click', (ev) => {
+      const lineStr = cell.getAttribute('data-line');
+      if (!lineStr) return;
+      const lineNum = parseInt(lineStr, 10);
+      const side = (cell.getAttribute('data-side') as 'new' | 'old') || 'new';
+      if (!Number.isNaN(lineNum)) openDraftAt(side, lineNum, (ev as MouseEvent).shiftKey);
+    });
+  });
+
+  // Draft editor controls
+  const draftTa = el.querySelector('#draft-textarea') as HTMLTextAreaElement | null;
+  draftTa?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      state.draft = null;
+      renderDiffPane();
+    } else if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) {
+      ev.preventDefault();
+      saveDraftComment(draftTa.value);
+    }
+  });
+
+  el.querySelector('#btn-cancel-draft')?.addEventListener('click', () => {
+    state.draft = null;
+    renderDiffPane();
+  });
+
+  el.querySelector('#btn-save-draft')?.addEventListener('click', () => {
+    if (draftTa) saveDraftComment(draftTa.value);
+  });
+
+  // Existing comment actions
+  el.querySelectorAll('.btn-edit-cmt').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-id');
+      const c = state.comments.find((x) => x.id === id);
+      if (!c) return;
+      state.draft = {
+        filePath: c.filePath,
+        side: c.side,
+        startLine: c.startLine,
+        endLine: c.endLine,
+        editingId: c.id,
+        initialBody: c.body,
+      };
+      renderDiffPane();
+      (document.getElementById('draft-textarea') as HTMLTextAreaElement | null)?.focus();
+    });
+  });
+
+  el.querySelectorAll('.btn-del-cmt').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = btn.getAttribute('data-id');
+      if (id) deleteCommentById(id);
+    });
+  });
+}
+
+function renderReviewBar() {
+  const el = document.getElementById('review-bar');
+  if (!el) return;
+
+  const openCount = state.comments.filter((c) => c.status !== 'sent').length;
+  const totalCount = state.comments.length;
+  const hasAny = totalCount > 0;
+
+  el.innerHTML = `
+    <button class="btn ${openCount > 0 ? 'btn-active' : ''}" id="btn-drawer" ${hasAny ? '' : 'disabled'}>
+      💬 ${openCount} open${totalCount > openCount ? ` / ${totalCount} total` : ' comments'}
+    </button>
+    ${state.toast ? `<span class="toast">${esc(state.toast)}</span>` : ''}
+    <div class="spacer"></div>
+    <button class="btn" id="btn-copy-cmts" ${hasAny ? '' : 'disabled'} title="Copy formatted review comments as Markdown">Copy</button>
+    ${
+      state.canUpdateContext
+        ? `<button class="btn ${state.attachedToChat ? 'btn-active' : ''}" id="btn-attach" ${
+            hasAny ? '' : 'disabled'
+          } title="Attach comments as context pill above chat input">
+             ${state.attachedToChat ? 'Attached ✓ (Detach)' : 'Attach to Chat'}
+           </button>`
+        : ''
+    }
+    ${
+      state.canMessage
+        ? `<button class="btn btn-primary" id="btn-send" ${
+            hasAny ? '' : 'disabled'
+          } title="Send all review comments directly to this conversation">
+             Send to Agent ↵
+           </button>`
+        : ''
+    }
+  `;
+
+  el.querySelector('#btn-drawer')?.addEventListener('click', () => {
+    state.drawerOpen = !state.drawerOpen;
+    renderDrawer();
+  });
+  el.querySelector('#btn-copy-cmts')?.addEventListener('click', () => copyCommentsToClipboard());
+  el.querySelector('#btn-attach')?.addEventListener('click', () => attachCommentsToChat());
+  el.querySelector('#btn-send')?.addEventListener('click', () => sendCommentsToAgent());
+}
+
+function renderDrawer() {
+  const backdrop = document.getElementById('drawer-backdrop');
+  const drawer = document.getElementById('drawer');
+  if (!backdrop || !drawer) return;
+
+  backdrop.classList.toggle('open', state.drawerOpen);
+  if (!state.drawerOpen) return;
+
+  const itemsHtml = state.comments
+    .map((c) => {
+      const range = c.startLine === c.endLine ? `L${c.startLine}` : `L${c.startLine}-L${c.endLine}`;
+      return `
+        <div class="drawer-item" data-file="${esc(c.filePath)}" data-id="${esc(c.id)}">
+          <div class="comment-card-header">
+            <span style="font-family:var(--font-mono);font-weight:600;">${esc(c.filePath)}</span>
+            <span class="comment-line-tag">${range}</span>
+            ${c.status === 'sent' ? '<span class="sent-tag">Sent</span>' : ''}
+            <div class="spacer"></div>
+            <button class="btn btn-danger btn-drawer-del" data-id="${esc(c.id)}">Delete</button>
+          </div>
+          <div class="comment-body">${esc(c.body)}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  drawer.innerHTML = `
+    <div class="drawer-header">
+      <span>Review Comments (${state.comments.length})</span>
+      <div class="spacer"></div>
+      <button class="btn btn-danger" id="btn-clear-all" ${state.comments.length ? '' : 'disabled'}>Clear All</button>
+      <button class="btn" id="btn-close-drawer">Close</button>
+    </div>
+    <div class="drawer-list">
+      ${itemsHtml || '<div class="empty-state">No comments yet.</div>'}
+    </div>
+  `;
+
+  backdrop.onclick = (ev) => {
+    if (ev.target === backdrop) {
+      state.drawerOpen = false;
+      renderDrawer();
+    }
+  };
+  drawer.querySelector('#btn-close-drawer')?.addEventListener('click', () => {
+    state.drawerOpen = false;
+    renderDrawer();
+  });
+  drawer.querySelector('#btn-clear-all')?.addEventListener('click', () => clearAllScopeComments());
+  drawer.querySelectorAll('.btn-drawer-del').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const id = btn.getAttribute('data-id');
+      if (id) deleteCommentById(id);
+    });
+  });
+  drawer.querySelectorAll('.drawer-item').forEach((item) => {
+    item.addEventListener('click', async () => {
+      const fp = item.getAttribute('data-file');
+      const id = item.getAttribute('data-id');
+      state.drawerOpen = false;
+      renderDrawer();
+      if (fp) {
+        state.selectedFile = fp;
+        renderSidebar();
+        await loadFileDiff(fp);
+        const row = document.querySelector(`[data-comment-id="${id}"]`);
+        row?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  });
+}
+
+function renderAll() {
+  renderHeader();
+  renderSidebar();
+  renderDiffPane();
+  renderReviewBar();
+  renderDrawer();
+}
+
+// Close branch picker when clicking outside
+document.addEventListener('click', () => {
+  if (state.openPicker) {
+    state.openPicker = null;
+    renderHeader();
+  }
+});
+
+// Bootstrap MCP App lifecycle (register handlers BEFORE connect!)
+renderShell();
+
+app.ontoolinput = () => {
+  state.loadingSummary = true;
+  renderDiffPane();
+};
+
+app.ontoolresult = (result) => {
+  state.loadingSummary = false;
+  if (result.structuredContent) {
+    applyInitialPayload(result.structuredContent as Record<string, unknown>);
+  }
+};
+
+app.onhostcontextchanged = (ctx) => {
+  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.locale) {
+    state.isZh = ctx.locale.toLowerCase().startsWith('zh');
+    renderAll();
+  }
+};
+
+async function init() {
+  await app.connect();
+  const ctx = app.getHostContext();
+  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale) state.isZh = ctx.locale.toLowerCase().startsWith('zh');
+
+  const caps = app.getHostCapabilities();
+  state.canMessage = Boolean(caps?.message);
+  state.canUpdateContext = Boolean(caps?.updateModelContext);
+
+  renderAll();
+
+  // Fallback if launched without initial tool result after a short beat
+  window.setTimeout(async () => {
+    if (!state.initializedFromTool && state.repos.length === 0) {
+      try {
+        const res = await callTool<{ repos: RepoInfo[] }>('app_list_repos', {});
+        state.repos = res.repos || [];
+        if (state.repos.length > 0) {
+          await selectRepo(state.repos[0].path);
+        } else {
+          renderAll();
+        }
+      } catch (e) {
+        state.error = e instanceof Error ? e.message : String(e);
+        renderAll();
+      }
+    }
+  }, 400);
+}
+
+init().catch((err) => {
+  state.error = `Failed to connect to Antigravity host: ${err instanceof Error ? err.message : String(err)}`;
+  renderAll();
+});

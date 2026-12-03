@@ -1,0 +1,25 @@
+{
+  "name": "antigravity-branch-review",
+  "version": "1.0.0",
+  "description": "Antigravity MCP App plugin for reviewing arbitrary Git branch & worktree diffs with inline comments synced back to chat.",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "build:server": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/server.mjs --banner:js=\"import { createRequire } from 'module'; const require = createRequire(import.meta.url);\"",
+    "build:ui": "node scripts/build-ui.mjs",
+    "build": "npm run build:server && npm run build:ui",
+    "typecheck": "tsc --noEmit",
+    "sync:local": "npm run build && node scripts/sync-local.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

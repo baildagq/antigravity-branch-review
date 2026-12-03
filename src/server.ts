@@ -1,0 +1,1504 @@
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { z } from 'zod';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import * as fs from 'node:fs/promises';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
+import * as os from 'node:os';
+import * as crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const PLUGIN_ROOT = path.resolve(__dirname, '..');
+const APP_URI = 'ui://branch-review/app.html';
+const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
+const WORKING_REF = '__WORKING__';
+const MAX_DIFF_LINES = 8000;
+
+// Parse --data-dir=... from CLI args
+function getDataDir(): string {
+  for (const arg of process.argv.slice(2)) {
+    if (arg.startsWith('--data-dir=')) {
+      return arg.slice('--data-dir='.length);
+    }
+  }
+  return path.join(os.homedir(), '.gemini', 'plugin-data', 'branch-review');
+}
+
+const DATA_DIR = getDataDir();
+const STATE_FILE = path.join(DATA_DIR, 'state.json');
+const COMMENTS_FILE = path.join(DATA_DIR, 'comments.json');
+
+interface RepoSelection {
+  baseRef: string;
+  headRef: string;
+  diffMode: 'three-dot' | 'two-dot' | 'working';
+}
+
+interface PersistedState {
+  lastRepoPath?: string;
+  customRepos: string[];
+  selections: Record<string, RepoSelection>;
+  viewedFiles: Record<string, string[]>;
+  contextLines?: number;
+}
+
+interface ReviewComment {
+  id: string;
+  repoPath: string;
+  baseRef: string;
+  headRef: string;
+  diffMode: string;
+  filePath: string;
+  side: 'new' | 'old';
+  startLine: number;
+  endLine: number;
+  codeSnippet: string;
+  body: string;
+  status: 'open' | 'sent';
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface RepoInfo {
+  path: string;
+  name: string;
+  parentLabel: string;
+  branch: string;
+  dirtyCount: number;
+  mtimeMs: number;
+}
+
+interface FileSummary {
+  filePath: string;
+  oldPath?: string;
+  status: 'M' | 'A' | 'D' | 'R' | 'C' | 'U' | 'T';
+  additions: number;
+  deletions: number;
+  isBinary: boolean;
+}
+
+interface DiffLine {
+  type: 'context' | 'add' | 'del';
+  oldLine: number | null;
+  newLine: number | null;
+  content: string;
+}
+
+interface DiffHunk {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+async function ensureDataDir(): Promise<void> {
+  await fs.mkdir(DATA_DIR, { recursive: true });
+}
+
+async function readJsonFile<T>(filePath: string, fallback: T): Promise<T> {
+  try {
+    const raw = await fs.readFile(filePath, 'utf8');
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+async function writeJsonFile(filePath: string, data: unknown): Promise<void> {
+  await ensureDataDir();
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf8');
+  await fs.rename(tmp, filePath);
+}
+
+async function loadState(): Promise<PersistedState> {
+  const s = await readJsonFile<Partial<PersistedState>>(STATE_FILE, {});
+  return {
+    lastRepoPath: s.lastRepoPath,
+    customRepos: Array.isArray(s.customRepos) ? s.customRepos : [],
+    selections: s.selections && typeof s.selections === 'object' ? s.selections : {},
+    viewedFiles: s.viewedFiles && typeof s.viewedFiles === 'object' ? s.viewedFiles : {},
+    contextLines: typeof s.contextLines === 'number' ? s.contextLines : 10,
+  };
+}
+
+async function saveState(state: PersistedState): Promise<void> {
+  await writeJsonFile(STATE_FILE, state);
+}
+
+async function loadComments(): Promise<ReviewComment[]> {
+  const data = await readJsonFile<ReviewComment[]>(COMMENTS_FILE, []);
+  return Array.isArray(data) ? data : [];
+}
+
+async function saveComments(comments: ReviewComment[]): Promise<void> {
+  await writeJsonFile(COMMENTS_FILE, comments);
+}
+
+async function runGit(
+  repoPath: string,
+  args: string[],
+  maxBuffer = 20 * 1024 * 1024
+): Promise<{ stdout: string; stderr: string }> {
+  try {
+    return await execFileAsync('git', ['-C', repoPath, ...args], {
+      maxBuffer,
+      encoding: 'utf8',
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' },
+    });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      throw new Error('Git executable not found in PATH. Please install Git to use Branch Review.');
+    }
+    throw err;
+  }
+}
+
+async function isGitRepo(dirPath: string): Promise<string | null> {
+  try {
+    const { stdout } = await runGit(dirPath, ['rev-parse', '--show-toplevel']);
+    const top = stdout.trim();
+    if (!top) return null;
+    try {
+      return await fs.realpath(top);
+    } catch {
+      return top;
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function expandWorktreesForRepo(repoPath: string): Promise<string[]> {
+  const results = new Set<string>();
+  const reposToExpand: string[] = [];
+
+  const top = await isGitRepo(repoPath);
+  if (top) {
+    reposToExpand.push(top);
+  } else {
+    // If a Project folder is a wrapper directory containing git repos (depth 1), include those repos
+    try {
+      const entries = await fs.readdir(repoPath, { withFileTypes: true });
+      for (const e of entries) {
+        if (e.isDirectory() && !e.name.startsWith('.')) {
+          const child = path.join(repoPath, e.name);
+          if (fsSync.existsSync(path.join(child, '.git'))) {
+            const childTop = await isGitRepo(child);
+            if (childTop) reposToExpand.push(childTop);
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  await Promise.all(
+    reposToExpand.map(async (repo) => {
+      results.add(repo);
+      try {
+        const { stdout } = await runGit(repo, ['worktree', 'list', '--porcelain']);
+        for (const line of stdout.split('\n')) {
+          if (line.startsWith('worktree ')) {
+            const wt = line.slice('worktree '.length).trim();
+            if (wt && fsSync.existsSync(wt)) {
+              try {
+                results.add(await fs.realpath(wt));
+              } catch {
+                results.add(wt);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    })
+  );
+
+  return Array.from(results);
+}
+
+async function getProjectRootPaths(): Promise<string[]> {
+  const paths: string[] = [];
+  try {
+    const caps = server.server.getClientCapabilities();
+    if (caps?.roots) {
+      const res = await server.server.listRoots();
+      for (const root of res.roots || []) {
+        if (root.uri && root.uri.startsWith('file://')) {
+          try {
+            const p = fileURLToPath(root.uri);
+            if (fsSync.existsSync(p)) paths.push(p);
+          } catch {
+            // ignore invalid file URI
+          }
+        }
+      }
+    }
+  } catch {
+    // Host may not implement roots/list or no workspace is active
+  }
+  return paths;
+}
+
+async function resolveGitDirFast(repoPath: string): Promise<string | null> {
+  const dotGit = path.join(repoPath, '.git');
+  try {
+    const st = await fs.lstat(dotGit);
+    if (st.isDirectory()) return dotGit;
+    if (st.isFile()) {
+      const text = await fs.readFile(dotGit, 'utf8');
+      const m = /^gitdir:\s*(.+)$/m.exec(text);
+      if (m) return path.resolve(repoPath, m[1].trim());
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+async function getRepoInfo(repoPath: string): Promise<RepoInfo | null> {
+  try {
+    const gitDir = await resolveGitDirFast(repoPath);
+    if (!gitDir) return null;
+
+    let branch = 'HEAD';
+    try {
+      const headText = (await fs.readFile(path.join(gitDir, 'HEAD'), 'utf8')).trim();
+      if (headText.startsWith('ref: refs/heads/')) {
+        branch = headText.slice('ref: refs/heads/'.length);
+      } else if (headText.startsWith('ref: ')) {
+        branch = headText.slice('ref: '.length);
+      } else if (headText.length >= 7) {
+        branch = `detached@${headText.slice(0, 7)}`;
+      }
+    } catch {
+      // ignore
+    }
+
+    let mtimeMs = 0;
+    for (const f of ['HEAD', 'index', 'logs/HEAD']) {
+      try {
+        const st = await fs.stat(path.join(gitDir, f));
+        if (st.mtimeMs > mtimeMs) mtimeMs = st.mtimeMs;
+      } catch {
+        // ignore
+      }
+    }
+    if (mtimeMs === 0) {
+      const st = await fs.stat(repoPath);
+      mtimeMs = st.mtimeMs;
+    }
+
+    const baseName = path.basename(repoPath);
+    const parentName = path.basename(path.dirname(repoPath));
+    const parentLabel =
+      parentName && parentName !== os.userInfo().username && parentName !== '/'
+        ? `${parentName}/${baseName}`
+        : baseName;
+
+    return {
+      path: repoPath,
+      name: baseName,
+      parentLabel,
+      branch,
+      dirtyCount: 0,
+      mtimeMs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function discoverRepos(extraPath?: string): Promise<RepoInfo[]> {
+  const home = os.homedir();
+  const state = await loadState();
+
+  const seedPaths = new Set<string>();
+
+  // 1. Active Project folders reported by host via MCP roots/list
+  const projectRoots = await getProjectRootPaths();
+  for (const r of projectRoots) {
+    seedPaths.add(r);
+  }
+
+  // 2. Explicitly added / remembered repos
+  for (const p of state.customRepos) {
+    if (fsSync.existsSync(p)) seedPaths.add(p);
+  }
+  if (state.lastRepoPath && fsSync.existsSync(state.lastRepoPath)) {
+    seedPaths.add(state.lastRepoPath);
+  }
+
+  // 3. Explicit extraPath passed by caller or UI "+" button
+  if (extraPath) {
+    const resolved = extraPath.startsWith('~')
+      ? path.join(home, extraPath.slice(1))
+      : path.resolve(extraPath);
+    const top = await isGitRepo(resolved);
+    if (top) {
+      seedPaths.add(top);
+      if (!state.customRepos.includes(top)) {
+        state.customRepos.unshift(top);
+        state.customRepos = state.customRepos.slice(0, 30);
+        await saveState(state);
+      }
+    }
+  }
+
+  // Expand `git worktree list` ONLY for the seed project/custom repos
+  const allPaths = new Set<string>();
+  const expandedLists = await Promise.all(
+    Array.from(seedPaths).map((p) => expandWorktreesForRepo(p))
+  );
+  for (const list of expandedLists) {
+    for (const wt of list) allPaths.add(wt);
+  }
+
+  const infos = (await Promise.all(Array.from(allPaths).map(getRepoInfo))).filter(
+    (x): x is RepoInfo => x !== null
+  );
+
+  infos.sort((a, b) => {
+    if (a.path === state.lastRepoPath) return -1;
+    if (b.path === state.lastRepoPath) return 1;
+    return b.mtimeMs - a.mtimeMs;
+  });
+
+  return infos;
+}
+
+async function refExists(repoPath: string, ref: string): Promise<boolean> {
+  if (!ref || ref === WORKING_REF) return true;
+  try {
+    await runGit(repoPath, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function listRefs(repoPath: string) {
+  const [headRes, localRes, remoteRes, tagRes, originHeadRes] = await Promise.all([
+    runGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => ({ stdout: 'HEAD' })),
+    runGit(repoPath, [
+      'for-each-ref',
+      '--sort=-committerdate',
+      '--format=%(refname:short)\t%(objectname:short)\t%(committerdate:relative)',
+      'refs/heads',
+    ]).catch(() => ({ stdout: '' })),
+    runGit(repoPath, [
+      'for-each-ref',
+      '--sort=-committerdate',
+      '--count=80',
+      '--format=%(refname:short)\t%(objectname:short)\t%(committerdate:relative)',
+      'refs/remotes',
+    ]).catch(() => ({ stdout: '' })),
+    runGit(repoPath, [
+      'for-each-ref',
+      '--sort=-creatordate',
+      '--count=20',
+      '--format=%(refname:short)\t%(objectname:short)\t%(creatordate:relative)',
+      'refs/tags',
+    ]).catch(() => ({ stdout: '' })),
+    runGit(repoPath, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => ({
+      stdout: '',
+    })),
+  ]);
+
+  const parseList = (out: string) =>
+    out
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => {
+        const [name, sha, date] = l.split('\t');
+        return { name, sha: sha || '', date: date || '' };
+      })
+      .filter((r) => r.name && !r.name.endsWith('/HEAD'));
+
+  const currentBranch = headRes.stdout.trim();
+  const localBranches = parseList(localRes.stdout);
+  const remoteBranches = parseList(remoteRes.stdout);
+  const tags = parseList(tagRes.stdout);
+  const defaultOriginBranch = originHeadRes.stdout.trim();
+
+  // Smart default baseRef detection:
+  // 1. Saved selection for this repo
+  // 2. Closest ancestor/merge-base among candidate integration branches
+  const state = await loadState();
+  const saved = state.selections[repoPath];
+  let suggestedBase = '';
+  if (saved?.baseRef && (await refExists(repoPath, saved.baseRef))) {
+    suggestedBase = saved.baseRef;
+  } else {
+    const candidateNames = new Set<string>();
+    const commonNames = ['main', 'master', 'develop', 'dev'];
+    for (const b of localBranches) {
+      if (b.name !== currentBranch) {
+        if (
+          commonNames.includes(b.name) ||
+          /^(main|master|develop|release|prod)/i.test(b.name)
+        ) {
+          candidateNames.add(b.name);
+        }
+      }
+    }
+    if (defaultOriginBranch && defaultOriginBranch !== `origin/${currentBranch}`) {
+      candidateNames.add(defaultOriginBranch);
+    }
+    for (const b of remoteBranches.slice(0, 15)) {
+      if (
+        b.name !== `origin/${currentBranch}` &&
+        /\/(main|master|develop|release)$/i.test(b.name)
+      ) {
+        candidateNames.add(b.name);
+      }
+    }
+    // Also add first 6 local branches as fallback candidates
+    for (const b of localBranches.slice(0, 6)) {
+      if (b.name !== currentBranch) candidateNames.add(b.name);
+    }
+
+    // Score candidates by fewest commits between merge-base and HEAD (and non-zero commits preferred)
+    let bestRef = '';
+    let bestScore = Number.POSITIVE_INFINITY;
+    await Promise.all(
+      Array.from(candidateNames)
+        .slice(0, 15)
+        .map(async (cand) => {
+          try {
+            const { stdout: mb } = await runGit(repoPath, ['merge-base', cand, 'HEAD']);
+            const baseSha = mb.trim();
+            if (!baseSha) return;
+            const { stdout: cnt } = await runGit(repoPath, [
+              'rev-list',
+              '--count',
+              `${baseSha}..HEAD`,
+            ]);
+            const ahead = parseInt(cnt.trim(), 10);
+            if (Number.isNaN(ahead)) return;
+            // Prefer branches where HEAD is > 0 commits ahead and closest (fewest commits)
+            const penalty = ahead === 0 ? 100000 : 0;
+            // Slight preference for local branch over remote if tied
+            const remotePenalty = cand.startsWith('origin/') ? 0.5 : 0;
+            const score = ahead + penalty + remotePenalty;
+            if (score < bestScore) {
+              bestScore = score;
+              bestRef = cand;
+            }
+          } catch {
+            // ignore
+          }
+        })
+    );
+
+    suggestedBase =
+      bestRef ||
+      defaultOriginBranch ||
+      localBranches.find((b) => b.name !== currentBranch)?.name ||
+      'HEAD~1';
+  }
+
+  const suggestedHead =
+    saved?.headRef && (saved.headRef === WORKING_REF || (await refExists(repoPath, saved.headRef)))
+      ? saved.headRef
+      : currentBranch && currentBranch !== 'HEAD'
+        ? currentBranch
+        : 'HEAD';
+
+  const suggestedMode = saved?.diffMode || (suggestedHead === WORKING_REF ? 'working' : 'three-dot');
+
+  return {
+    repoPath,
+    currentBranch,
+    defaultOriginBranch,
+    localBranches,
+    remoteBranches,
+    tags,
+    suggestedBase,
+    suggestedHead,
+    suggestedMode,
+  };
+}
+
+function buildDiffArgs(
+  baseRef: string,
+  headRef: string,
+  diffMode: 'three-dot' | 'two-dot' | 'working'
+): { rangeArgs: string[]; includeUntracked: boolean } {
+  if (diffMode === 'working' || headRef === WORKING_REF) {
+    return { rangeArgs: [baseRef], includeUntracked: true };
+  }
+  if (diffMode === 'two-dot') {
+    return { rangeArgs: [`${baseRef}..${headRef}`], includeUntracked: false };
+  }
+  return { rangeArgs: [`${baseRef}...${headRef}`], includeUntracked: false };
+}
+
+async function getDiffSummary(
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: 'three-dot' | 'two-dot' | 'working'
+) {
+  const { rangeArgs, includeUntracked } = buildDiffArgs(baseRef, headRef, diffMode);
+
+  const [numstatRes, nameStatusRes, mergeBaseRes, commitsRes] = await Promise.all([
+    runGit(repoPath, ['diff', '-M', '--numstat', '-z', ...rangeArgs]),
+    runGit(repoPath, ['diff', '-M', '--name-status', '-z', ...rangeArgs]),
+    headRef === WORKING_REF
+      ? runGit(repoPath, ['rev-parse', '--short', baseRef]).catch(() => ({ stdout: '' }))
+      : runGit(repoPath, ['merge-base', baseRef, headRef]).catch(() => ({ stdout: '' })),
+    headRef === WORKING_REF
+      ? runGit(repoPath, ['log', '--oneline', '-n', '30', `${baseRef}..HEAD`]).catch(() => ({
+          stdout: '',
+        }))
+      : runGit(repoPath, ['log', '--oneline', '-n', '30', `${baseRef}..${headRef}`]).catch(() => ({
+          stdout: '',
+        })),
+  ]);
+
+  // Parse --name-status -z
+  const statusMap = new Map<string, { status: FileSummary['status']; oldPath?: string }>();
+  const nsTokens = nameStatusRes.stdout.split('\0');
+  for (let i = 0; i < nsTokens.length; ) {
+    const rawStatus = nsTokens[i++];
+    if (!rawStatus) break;
+    const code = rawStatus[0] as FileSummary['status'];
+    if (code === 'R' || code === 'C') {
+      const oldPath = nsTokens[i++];
+      const newPath = nsTokens[i++];
+      if (newPath) statusMap.set(newPath, { status: code, oldPath });
+    } else {
+      const filePath = nsTokens[i++];
+      if (filePath) statusMap.set(filePath, { status: code });
+    }
+  }
+
+  // Parse --numstat -z
+  // Format: "<add>\t<del>\t<path>\0" OR for rename: "<add>\t<del>\t\0<old>\0<new>\0"
+  const files: FileSummary[] = [];
+  const numTokens = numstatRes.stdout.split('\0');
+  for (let i = 0; i < numTokens.length; ) {
+    const entry = numTokens[i++];
+    if (!entry) continue;
+    const parts = entry.split('\t');
+    if (parts.length < 3) continue;
+    const addRaw = parts[0];
+    const delRaw = parts[1];
+    let filePath = parts.slice(2).join('\t');
+    let oldPath: string | undefined;
+    if (filePath === '') {
+      // Rename entry
+      oldPath = numTokens[i++];
+      filePath = numTokens[i++];
+    }
+    if (!filePath) continue;
+    const isBinary = addRaw === '-' && delRaw === '-';
+    const additions = isBinary ? 0 : parseInt(addRaw, 10) || 0;
+    const deletions = isBinary ? 0 : parseInt(delRaw, 10) || 0;
+    const st = statusMap.get(filePath);
+    files.push({
+      filePath,
+      oldPath: oldPath || st?.oldPath,
+      status: st?.status || 'M',
+      additions,
+      deletions,
+      isBinary,
+    });
+  }
+
+  // Add untracked files in working mode
+  if (includeUntracked) {
+    try {
+      const { stdout: untrackedOut } = await runGit(repoPath, [
+        'ls-files',
+        '--others',
+        '--exclude-standard',
+        '-z',
+      ]);
+      const existing = new Set(files.map((f) => f.filePath));
+      for (const fp of untrackedOut.split('\0').filter(Boolean)) {
+        if (existing.has(fp)) continue;
+        let lineCount = 0;
+        let isBinary = false;
+        try {
+          const buf = await fs.readFile(path.join(repoPath, fp));
+          if (buf.subarray(0, 8000).includes(0)) {
+            isBinary = true;
+          } else {
+            const text = buf.toString('utf8');
+            lineCount = text.length === 0 ? 0 : text.split('\n').length;
+          }
+        } catch {
+          // ignore
+        }
+        files.push({
+          filePath: fp,
+          status: 'U',
+          additions: lineCount,
+          deletions: 0,
+          isBinary,
+        });
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  files.sort((a, b) => a.filePath.localeCompare(b.filePath));
+
+  const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
+  const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
+  const commits = commitsRes.stdout
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .map((l) => {
+      const sp = l.indexOf(' ');
+      return { sha: sp > 0 ? l.slice(0, sp) : l, subject: sp > 0 ? l.slice(sp + 1) : '' };
+    });
+
+  // Save last selection
+  const state = await loadState();
+  state.lastRepoPath = repoPath;
+  state.selections[repoPath] = { baseRef, headRef, diffMode };
+  await saveState(state);
+
+  const scopeKey = `${repoPath}::${baseRef}::${headRef}`;
+  const viewed = state.viewedFiles[scopeKey] || [];
+
+  return {
+    repoPath,
+    baseRef,
+    headRef,
+    diffMode,
+    mergeBase: mergeBaseRes.stdout.trim().slice(0, 10),
+    commits,
+    totalFiles: files.length,
+    totalAdditions,
+    totalDeletions,
+    files,
+    viewedFiles: viewed,
+  };
+}
+
+function parseUnifiedDiff(patch: string): {
+  hunks: DiffHunk[];
+  isBinary: boolean;
+  truncated: boolean;
+} {
+  const lines = patch.split('\n');
+  const hunks: DiffHunk[] = [];
+  let isBinary = false;
+  let truncated = false;
+  let renderedCount = 0;
+  let current: DiffHunk | null = null;
+  let oldLine = 0;
+  let newLine = 0;
+
+  const hunkHeaderRe = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('Binary files ') || line === 'GIT binary patch') {
+      isBinary = true;
+      continue;
+    }
+    const m = hunkHeaderRe.exec(line);
+    if (m) {
+      if (renderedCount >= MAX_DIFF_LINES) {
+        truncated = true;
+        break;
+      }
+      oldLine = parseInt(m[1], 10);
+      const oldLines = m[2] !== undefined ? parseInt(m[2], 10) : 1;
+      newLine = parseInt(m[3], 10);
+      const newLines = m[4] !== undefined ? parseInt(m[4], 10) : 1;
+      current = {
+        header: line,
+        oldStart: oldLine,
+        oldLines,
+        newStart: newLine,
+        newLines,
+        lines: [],
+      };
+      hunks.push(current);
+      continue;
+    }
+    if (!current) continue;
+    if (line.startsWith('\\ No newline at end of file')) {
+      continue;
+    }
+    if (renderedCount >= MAX_DIFF_LINES) {
+      truncated = true;
+      break;
+    }
+    if (line.startsWith('+')) {
+      current.lines.push({
+        type: 'add',
+        oldLine: null,
+        newLine: newLine++,
+        content: line.slice(1),
+      });
+      renderedCount++;
+    } else if (line.startsWith('-')) {
+      current.lines.push({
+        type: 'del',
+        oldLine: oldLine++,
+        newLine: null,
+        content: line.slice(1),
+      });
+      renderedCount++;
+    } else if (line.startsWith(' ')) {
+      current.lines.push({
+        type: 'context',
+        oldLine: oldLine++,
+        newLine: newLine++,
+        content: line.slice(1),
+      });
+      renderedCount++;
+    }
+  }
+
+  return { hunks, isBinary, truncated };
+}
+
+async function readNewSideFileLines(
+  repoPath: string,
+  headRef: string,
+  diffMode: 'three-dot' | 'two-dot' | 'working',
+  filePath: string
+): Promise<string[] | null> {
+  try {
+    if (diffMode === 'working' || headRef === WORKING_REF) {
+      const fullPath = path.join(repoPath, filePath);
+      const st = await fs.stat(fullPath);
+      if (st.size > 2 * 1024 * 1024) return null;
+      const content = await fs.readFile(fullPath, 'utf8');
+      return content.split('\n');
+    } else {
+      const { stdout } = await runGit(repoPath, ['show', `${headRef}:${filePath}`], 5 * 1024 * 1024);
+      return stdout.split('\n');
+    }
+  } catch {
+    return null;
+  }
+}
+
+async function getFileDiff(
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: 'three-dot' | 'two-dot' | 'working',
+  filePath: string,
+  oldPath?: string,
+  status?: string,
+  contextLines = 3,
+  ignoreWhitespace = false
+) {
+  const absPath = path.join(repoPath, filePath);
+
+  // Untracked file handling
+  if (status === 'U') {
+    try {
+      const st = await fs.stat(absPath);
+      if (st.size > 1.5 * 1024 * 1024) {
+        return {
+          filePath,
+          oldPath,
+          absPath,
+          status: 'U',
+          isBinary: false,
+          tooLarge: true,
+          hunks: [],
+          totalNewLines: 0,
+        };
+      }
+      const buf = await fs.readFile(absPath);
+      if (buf.subarray(0, 8000).includes(0)) {
+        return {
+          filePath,
+          oldPath,
+          absPath,
+          status: 'U',
+          isBinary: true,
+          hunks: [],
+          totalNewLines: 0,
+        };
+      }
+      const rawLines = buf.toString('utf8').split('\n');
+      const truncated = rawLines.length > MAX_DIFF_LINES;
+      const sliced = truncated ? rawLines.slice(0, MAX_DIFF_LINES) : rawLines;
+      const hunkLines: DiffLine[] = sliced.map((content, idx) => ({
+        type: 'add',
+        oldLine: null,
+        newLine: idx + 1,
+        content,
+      }));
+      return {
+        filePath,
+        oldPath,
+        absPath,
+        status: 'U',
+        isBinary: false,
+        truncated,
+        totalNewLines: rawLines.length,
+        hunks: [
+          {
+            header: `@@ -0,0 +1,${sliced.length} @@ (untracked file)`,
+            oldStart: 0,
+            oldLines: 0,
+            newStart: 1,
+            newLines: sliced.length,
+            lines: hunkLines,
+          },
+        ],
+      };
+    } catch (err) {
+      return {
+        filePath,
+        oldPath,
+        absPath,
+        status: 'U',
+        isBinary: false,
+        error: String(err),
+        hunks: [],
+        totalNewLines: 0,
+      };
+    }
+  }
+
+  const { rangeArgs } = buildDiffArgs(baseRef, headRef, diffMode);
+  const args = ['diff', '-M', `-U${Math.max(0, Math.min(99999, contextLines))}`];
+  if (ignoreWhitespace) args.push('-w');
+  args.push(...rangeArgs, '--');
+  if (oldPath && oldPath !== filePath) args.push(oldPath);
+  args.push(filePath);
+
+  const { stdout } = await runGit(repoPath, args);
+  const { hunks, isBinary, truncated } = parseUnifiedDiff(stdout);
+  const newLinesArr = status === 'D' ? null : await readNewSideFileLines(repoPath, headRef, diffMode, filePath);
+
+  return {
+    filePath,
+    oldPath,
+    absPath,
+    status: status || 'M',
+    isBinary,
+    truncated,
+    totalNewLines: newLinesArr ? newLinesArr.length : 0,
+    hunks,
+  };
+}
+
+function formatCommentsMarkdown(
+  comments: ReviewComment[],
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: string
+): string {
+  const open = comments.filter((c) => c.status !== 'sent');
+  const list = open.length > 0 ? open : comments;
+  if (list.length === 0) return 'No review comments.';
+
+  const headLabel = headRef === WORKING_REF ? 'Working Tree' : headRef;
+  const sep = diffMode === 'two-dot' ? '..' : '...';
+  const lines: string[] = [
+    `## Branch Review Feedback`,
+    `- **Repository / Worktree**: \`${repoPath}\``,
+    `- **Diff**: \`${baseRef}${sep}${headLabel}\``,
+    `- **Comments**: ${list.length}`,
+    '',
+  ];
+
+  // Group by filePath
+  const byFile = new Map<string, ReviewComment[]>();
+  for (const c of list) {
+    const arr = byFile.get(c.filePath) || [];
+    arr.push(c);
+    byFile.set(c.filePath, arr);
+  }
+
+  for (const [fp, fileComments] of byFile.entries()) {
+    fileComments.sort((a, b) => a.startLine - b.startLine);
+    lines.push(`### \`${fp}\``);
+    for (const c of fileComments) {
+      const range =
+        c.startLine === c.endLine ? `L${c.startLine}` : `L${c.startLine}-L${c.endLine}`;
+      const sideTag = c.side === 'old' ? ' (base/deleted side)' : '';
+      lines.push(`- **${fp}:${range}${sideTag}**`);
+      if (c.codeSnippet.trim()) {
+        const snippetLines = c.codeSnippet.split('\n').slice(0, 12);
+        lines.push('  ```');
+        for (const sl of snippetLines) lines.push(`  ${sl}`);
+        lines.push('  ```');
+      }
+      lines.push(`  **Comment**: ${c.body.replace(/\n/g, '\n  ')}`);
+      lines.push('');
+    }
+  }
+
+  lines.push('Please address the review comments above in the specified repository/worktree.');
+  return lines.join('\n');
+}
+
+// Create MCP Server
+const server = new McpServer(
+  {
+    name: 'branch-review',
+    version: '1.0.0',
+  },
+  {
+    capabilities: {
+      resources: {},
+      tools: {},
+    },
+  }
+);
+
+// 1. Register UI HTML resource
+server.registerResource(
+  'Branch Review UI',
+  APP_URI,
+  {
+    title: 'Branch Review UI',
+    description: 'Interactive Git branch/worktree diff viewer and inline review comment panel',
+    mimeType: RESOURCE_MIME_TYPE,
+    _meta: {
+      ui: {
+        prefersBorder: false,
+      },
+    },
+  },
+  async () => {
+    const htmlPath = path.join(PLUGIN_ROOT, 'dist', 'app.html');
+    const html = await fs.readFile(htmlPath, 'utf8');
+    return {
+      contents: [
+        {
+          uri: APP_URI,
+          mimeType: RESOURCE_MIME_TYPE,
+          text: html,
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    };
+  }
+);
+
+// 2. Main entrypoint tool (aux_pane + model callable)
+server.registerTool(
+  'open_branch_review',
+  {
+    title: 'Branch Review',
+    description:
+      'Open the interactive Branch Review side panel to compare any Git branches/refs or worktree changes, inspect diffs, and leave line-level comments synced back to this conversation.',
+    inputSchema: {
+      repoPath: z
+        .string()
+        .optional()
+        .describe('Absolute path to a Git repository or worktree. Optional; auto-discovers if omitted.'),
+      baseRef: z
+        .string()
+        .optional()
+        .describe('Base branch, tag, or commit ref to compare from (e.g., "main", "develop").'),
+      headRef: z
+        .string()
+        .optional()
+        .describe('Head branch, commit ref, or "__WORKING__" for working tree.'),
+      diffMode: z
+        .enum(['three-dot', 'two-dot', 'working'])
+        .optional()
+        .describe('Diff comparison mode: three-dot (PR diff), two-dot (tree diff), or working.'),
+    },
+    _meta: {
+      ui: {
+        resourceUri: APP_URI,
+      },
+      'com.google.antigravity/ui': {
+        entrypoints: [{ type: 'aux_pane', title: 'Branch Review' }],
+      },
+    },
+  },
+  async (args) => {
+    const repos = await discoverRepos(args.repoPath);
+    let selectedRepo = args.repoPath ? await isGitRepo(args.repoPath) : null;
+    if (!selectedRepo && repos.length > 0) {
+      selectedRepo = repos[0].path;
+    }
+
+    if (!selectedRepo) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: 'Opened Branch Review panel. No Git repositories were auto-detected; enter a repository or worktree path in the panel.',
+          },
+        ],
+        structuredContent: {
+          repos: [],
+          selectedRepo: null,
+        },
+      };
+    }
+
+    const refs = await listRefs(selectedRepo);
+    const baseRef = args.baseRef || refs.suggestedBase;
+    const headRef = args.headRef || refs.suggestedHead;
+    const diffMode =
+      args.diffMode || (headRef === WORKING_REF ? 'working' : refs.suggestedMode || 'three-dot');
+
+    let summary = null;
+    let error: string | undefined;
+    try {
+      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode);
+    } catch (e) {
+      error = e instanceof Error ? e.message : String(e);
+    }
+
+    const savedState = await loadState();
+    const allComments = await loadComments();
+    const comments = allComments.filter(
+      (c) => c.repoPath === selectedRepo && c.baseRef === baseRef && c.headRef === headRef
+    );
+
+    const headLabel = headRef === WORKING_REF ? 'Working Tree' : headRef;
+    const textSummary = summary
+      ? `Opened Branch Review for ${selectedRepo} (${baseRef} -> ${headLabel}, ${diffMode}): ${summary.totalFiles} files changed (+${summary.totalAdditions} -${summary.totalDeletions}), ${comments.filter((c) => c.status !== 'sent').length} open comment(s).`
+      : `Opened Branch Review for ${selectedRepo}. Error loading diff: ${error}`;
+
+    return {
+      content: [{ type: 'text', text: textSummary }],
+      structuredContent: {
+        repos,
+        selectedRepo,
+        refs,
+        summary,
+        comments,
+        prefs: { contextLines: savedState.contextLines ?? 10 },
+        error,
+      },
+    };
+  }
+);
+
+// 3. Model + App tool: read pending comments
+server.registerTool(
+  'get_review_comments',
+  {
+    title: 'Get Branch Review Comments',
+    description:
+      'Read saved inline code review comments from Branch Review (optionally filtered by repoPath). Useful when the user asks to address their pending review comments.',
+    inputSchema: {
+      repoPath: z.string().optional().describe('Optional repository/worktree path filter.'),
+      includeSent: z.boolean().optional().describe('Include comments already marked as sent.'),
+    },
+  },
+  async ({ repoPath, includeSent }) => {
+    const all = await loadComments();
+    const filtered = all.filter((c) => {
+      if (repoPath && c.repoPath !== repoPath) return false;
+      if (!includeSent && c.status === 'sent') return false;
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      return {
+        content: [{ type: 'text', text: 'No pending Branch Review comments found.' }],
+        structuredContent: { comments: [] },
+      };
+    }
+
+    const first = filtered[0];
+    const md = formatCommentsMarkdown(
+      filtered,
+      first.repoPath,
+      first.baseRef,
+      first.headRef,
+      first.diffMode
+    );
+    return {
+      content: [{ type: 'text', text: md }],
+      structuredContent: { comments: filtered },
+    };
+  }
+);
+
+// --- App-only tools (hidden from model, callable by the UI iframe) ---
+const APP_ONLY_META = { ui: { visibility: ['app'] } };
+
+server.registerTool(
+  'app_list_repos',
+  {
+    title: 'List Git Repositories & Worktrees',
+    description: 'Discover local Git repos and worktrees, optionally adding a custom path.',
+    inputSchema: {
+      extraPath: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ extraPath }) => {
+    let customError: string | undefined;
+    let addedPath: string | null = null;
+    if (extraPath) {
+      const resolved = extraPath.startsWith('~')
+        ? path.join(os.homedir(), extraPath.slice(1))
+        : path.resolve(extraPath);
+      addedPath = await isGitRepo(resolved);
+      if (!addedPath) {
+        customError = `Not a valid Git repository: ${resolved}`;
+      }
+    }
+    const repos = await discoverRepos(addedPath || undefined);
+    return {
+      content: [{ type: 'text', text: `Found ${repos.length} repositories.` }],
+      structuredContent: { repos, addedPath, error: customError },
+    };
+  }
+);
+
+server.registerTool(
+  'app_list_refs',
+  {
+    title: 'List Git Refs',
+    description: 'List branches, tags, and suggested diff refs for a repository.',
+    inputSchema: {
+      repoPath: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath }) => {
+    const refs = await listRefs(repoPath);
+    return {
+      content: [{ type: 'text', text: `Loaded refs for ${repoPath}` }],
+      structuredContent: refs,
+    };
+  }
+);
+
+server.registerTool(
+  'app_get_diff_summary',
+  {
+    title: 'Get Diff Summary',
+    description: 'Get changed files and stats between two refs.',
+    inputSchema: {
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, baseRef, headRef, diffMode }) => {
+    try {
+      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode);
+      const allComments = await loadComments();
+      const comments = allComments.filter(
+        (c) => c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef
+      );
+      return {
+        content: [{ type: 'text', text: `${summary.totalFiles} files changed.` }],
+        structuredContent: { summary, comments },
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { error: msg },
+      };
+    }
+  }
+);
+
+server.registerTool(
+  'app_get_file_diff',
+  {
+    title: 'Get File Diff',
+    description: 'Get parsed hunks for a single file diff.',
+    inputSchema: {
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+      filePath: z.string(),
+      oldPath: z.string().optional(),
+      status: z.string().optional(),
+      contextLines: z.number().optional(),
+      ignoreWhitespace: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    try {
+      const diff = await getFileDiff(
+        args.repoPath,
+        args.baseRef,
+        args.headRef,
+        args.diffMode,
+        args.filePath,
+        args.oldPath,
+        args.status,
+        args.contextLines ?? 3,
+        args.ignoreWhitespace ?? false
+      );
+      return {
+        content: [{ type: 'text', text: `Loaded diff for ${args.filePath}` }],
+        structuredContent: diff,
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { error: msg },
+      };
+    }
+  }
+);
+
+server.registerTool(
+  'app_expand_context',
+  {
+    title: 'Expand Context Lines',
+    description: 'Fetch unchanged lines from a file to expand context between hunks.',
+    inputSchema: {
+      repoPath: z.string(),
+      headRef: z.string(),
+      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+      filePath: z.string(),
+      startNewLine: z.number(),
+      endNewLine: z.number(),
+      oldLineOffset: z.number(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, headRef, diffMode, filePath, startNewLine, endNewLine, oldLineOffset }) => {
+    const fileLines = await readNewSideFileLines(repoPath, headRef, diffMode, filePath);
+    if (!fileLines) {
+      return {
+        content: [{ type: 'text', text: 'Could not read file lines.' }],
+        structuredContent: { lines: [] },
+      };
+    }
+    const start = Math.max(1, startNewLine);
+    const end = Math.min(fileLines.length, endNewLine);
+    const lines: DiffLine[] = [];
+    for (let ln = start; ln <= end; ln++) {
+      lines.push({
+        type: 'context',
+        oldLine: ln + oldLineOffset > 0 ? ln + oldLineOffset : null,
+        newLine: ln,
+        content: fileLines[ln - 1] ?? '',
+      });
+    }
+    return {
+      content: [{ type: 'text', text: `Expanded ${lines.length} lines.` }],
+      structuredContent: { lines },
+    };
+  }
+);
+
+server.registerTool(
+  'app_save_comment',
+  {
+    title: 'Save Inline Comment',
+    description: 'Create or update a persisted inline review comment.',
+    inputSchema: {
+      id: z.string().optional(),
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      diffMode: z.string(),
+      filePath: z.string(),
+      side: z.enum(['new', 'old']),
+      startLine: z.number(),
+      endLine: z.number(),
+      codeSnippet: z.string(),
+      body: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async (args) => {
+    const comments = await loadComments();
+    const now = new Date().toISOString();
+    let savedComment: ReviewComment;
+    if (args.id) {
+      const idx = comments.findIndex((c) => c.id === args.id);
+      if (idx >= 0) {
+        comments[idx] = {
+          ...comments[idx],
+          body: args.body,
+          updatedAt: now,
+          status: 'open',
+        };
+        savedComment = comments[idx];
+      } else {
+        savedComment = {
+          id: args.id,
+          repoPath: args.repoPath,
+          baseRef: args.baseRef,
+          headRef: args.headRef,
+          diffMode: args.diffMode,
+          filePath: args.filePath,
+          side: args.side,
+          startLine: args.startLine,
+          endLine: args.endLine,
+          codeSnippet: args.codeSnippet,
+          body: args.body,
+          status: 'open',
+          createdAt: now,
+          updatedAt: now,
+        };
+        comments.push(savedComment);
+      }
+    } else {
+      savedComment = {
+        id: crypto.randomUUID(),
+        repoPath: args.repoPath,
+        baseRef: args.baseRef,
+        headRef: args.headRef,
+        diffMode: args.diffMode,
+        filePath: args.filePath,
+        side: args.side,
+        startLine: args.startLine,
+        endLine: args.endLine,
+        codeSnippet: args.codeSnippet,
+        body: args.body,
+        status: 'open',
+        createdAt: now,
+        updatedAt: now,
+      };
+      comments.push(savedComment);
+    }
+    await saveComments(comments);
+    const scoped = comments.filter(
+      (c) => c.repoPath === args.repoPath && c.baseRef === args.baseRef && c.headRef === args.headRef
+    );
+    return {
+      content: [{ type: 'text', text: 'Saved comment.' }],
+      structuredContent: { comment: savedComment, comments: scoped },
+    };
+  }
+);
+
+server.registerTool(
+  'app_delete_comment',
+  {
+    title: 'Delete or Mark Comments',
+    description: 'Delete one comment, clear scope comments, or mark them as sent.',
+    inputSchema: {
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      id: z.string().optional(),
+      action: z.enum(['delete_one', 'clear_scope', 'mark_sent']).default('delete_one'),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, baseRef, headRef, id, action }) => {
+    let comments = await loadComments();
+    if (action === 'delete_one' && id) {
+      comments = comments.filter((c) => c.id !== id);
+    } else if (action === 'clear_scope') {
+      comments = comments.filter(
+        (c) => !(c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef)
+      );
+    } else if (action === 'mark_sent') {
+      const now = new Date().toISOString();
+      comments = comments.map((c) =>
+        c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef
+          ? { ...c, status: 'sent', updatedAt: now }
+          : c
+      );
+    }
+    await saveComments(comments);
+    const scoped = comments.filter(
+      (c) => c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef
+    );
+    return {
+      content: [{ type: 'text', text: `Updated comments (${action}).` }],
+      structuredContent: { comments: scoped },
+    };
+  }
+);
+
+server.registerTool(
+  'app_save_prefs',
+  {
+    title: 'Save UI Preferences',
+    description: 'Persist Branch Review UI preferences such as default context lines.',
+    inputSchema: {
+      contextLines: z.number().int().min(0).max(99999).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ contextLines }) => {
+    const state = await loadState();
+    if (typeof contextLines === 'number') {
+      state.contextLines = contextLines;
+    }
+    await saveState(state);
+    return {
+      content: [{ type: 'text', text: 'Saved preferences.' }],
+      structuredContent: { prefs: { contextLines: state.contextLines ?? 10 } },
+    };
+  }
+);
+
+server.registerTool(
+  'app_toggle_viewed',
+  {
+    title: 'Toggle File Viewed State',
+    description: 'Mark or unmark a file as viewed in the current diff scope.',
+    inputSchema: {
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      filePath: z.string(),
+      viewed: z.boolean(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ repoPath, baseRef, headRef, filePath, viewed }) => {
+    const state = await loadState();
+    const key = `${repoPath}::${baseRef}::${headRef}`;
+    const set = new Set<string>(state.viewedFiles[key] || []);
+    if (viewed) set.add(filePath);
+    else set.delete(filePath);
+    state.viewedFiles[key] = Array.from(set);
+    await saveState(state);
+    return {
+      content: [{ type: 'text', text: 'Updated viewed state.' }],
+      structuredContent: { viewedFiles: state.viewedFiles[key] },
+    };
+  }
+);
+
+async function main() {
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  console.error('branch-review server error:', err);
+  process.exit(1);
+});

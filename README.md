@@ -1,0 +1,74 @@
+# Branch Review for Antigravity
+
+An interactive **MCP App** side-panel plugin for **Google Antigravity** that lets you review arbitrary Git branch, commit, or worktree diffs right next to your conversation — and send line-level or multi-line inline comments directly back to the agent.
+
+## Why Branch Review?
+
+Antigravity's built-in Review pane focuses on uncommitted working-tree edits or auto-detected default branches in the active project root. **Branch Review** fills the gap when you need to:
+
+- Compare **any two branches, tags, or commit SHAs** (e.g. `feature/foo` vs `release/v2` instead of `origin/main`).
+- Review changes across **multiple Git worktrees** (including worktrees created outside the main checkout).
+- Leave GitHub PR-style **line and multi-line inline comments** and sync them straight into the active Antigravity conversation with one click.
+
+## Features
+
+- **Project & Worktree Aware**: Reads active Project folders via MCP `roots/list` and expands their `git worktree list`, plus a `+` button to add any local repository/worktree path.
+- **Three Comparison Modes**:
+  - **PR Diff** (`base...head`): Changes introduced on `head` since the merge-base with `base` (GitHub PR semantics).
+  - **Direct Diff** (`base..head`): Direct snapshot comparison between `base` and `head`.
+  - **Working Tree** (`base → working`): Includes committed, staged, unstaged, and untracked changes against `base`.
+- **Searchable Branch & Ref Picker**: Filter local branches, remote branches, tags, or enter any commit SHA directly.
+- **Directory Tree & Flat List Views**: Switch between a VS Code / GitHub-style compact folder tree (with collapse/expand all) and a flat file list, complete with filename filtering, `M/A/D/R/U` status badges, `+/-` stats, comment counters, and persistent **Viewed** checkmarks.
+- **Rich Diff Viewer**:
+  - **Unified** and **Split** (side-by-side) views
+  - Intra-line word diff highlighting & lightweight syntax highlighting
+  - Configurable & persisted default **Context Lines** (`3`, `10`, `20`, `50`, `Full file`, or custom count)
+  - Expandable hidden lines (`+20` / `Expand all`) that seamlessly merge adjacent hunks
+  - Ignore whitespace (`-w`) toggle & one-click **Open** to view the full file in Antigravity's side pane
+- **Native Conversation Sync**:
+  - Click `+` or any line number to comment; **`Shift + Click`** another line number to select a multi-line range
+  - **Attach to Chat** (`updateModelContext`): Attaches open comments as a context pill above your chat composer
+  - **Send to Agent** (`sendMessage`): Posts structured feedback (repo path, diff range, file paths, line numbers, code snippets, and comments) straight into the current conversation
+  - **Copy**: Copies formatted Markdown feedback to the clipboard
+- **Automatic Theme & Locale**: Adapts seamlessly to Antigravity Light/Dark themes and host locale (English / 中文).
+
+## Installation
+
+Pre-built self-contained bundles (`dist/server.mjs` and `dist/app.html`) are committed to this repository, so **no `npm install` or build step is required** to use the plugin.
+
+### Option 1: Clone directly into Antigravity plugins (no restart required)
+
+```bash
+git clone https://github.com/<your-username>/antigravity-branch-review ~/.gemini/config/plugins/branch-review
+```
+
+Antigravity discovers the plugin automatically. Open any conversation and click **`+` → Branch Review** in the side panel (or ask the agent to *"Open Branch Review"*).
+
+### Option 2: Install via Antigravity CLI
+
+```bash
+git clone https://github.com/<your-username>/antigravity-branch-review
+agy plugin install ./antigravity-branch-review
+```
+
+## Development
+
+Requirements: Node.js 20+ and Git.
+
+```bash
+npm install
+npm run typecheck
+npm run build
+```
+
+To rebuild and sync your local changes directly into `~/.gemini/config/plugins/branch-review`:
+
+```bash
+npm run sync:local
+```
+
+Then restart the `branch-review_branch-review` MCP server from **Customizations → Installed → Branch Review → MCP → Restart** (for server changes) or close and reopen the **Branch Review** side-panel tab (for UI-only changes).
+
+## License
+
+[MIT](./LICENSE)
