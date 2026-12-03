@@ -18,7 +18,27 @@ const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const APP_URI = 'ui://branch-review/app.html';
 const RESOURCE_MIME_TYPE = 'text/html;profile=mcp-app';
 const WORKING_REF = '__WORKING__';
+const EMPTY_TREE_SHA = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 const MAX_DIFF_LINES = 8000;
+
+type DiffMode =
+  | 'three-dot'
+  | 'two-dot'
+  | 'working'
+  | 'uncommitted'
+  | 'staged'
+  | 'unstaged'
+  | 'commit';
+
+const DiffModeSchema = z.enum([
+  'three-dot',
+  'two-dot',
+  'working',
+  'uncommitted',
+  'staged',
+  'unstaged',
+  'commit',
+]);
 
 // Parse --data-dir=... from CLI args
 function getDataDir(): string {
@@ -37,7 +57,22 @@ const COMMENTS_FILE = path.join(DATA_DIR, 'comments.json');
 interface RepoSelection {
   baseRef: string;
   headRef: string;
-  diffMode: 'three-dot' | 'two-dot' | 'working';
+  diffMode: DiffMode;
+  commitSha?: string;
+}
+
+interface CommitInfo {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  author: string;
+  relativeDate: string;
+}
+
+interface WorkingCounts {
+  uncommitted: number;
+  staged: number;
+  unstaged: number;
 }
 
 interface PersistedState {
@@ -54,6 +89,7 @@ interface ReviewComment {
   baseRef: string;
   headRef: string;
   diffMode: string;
+  commitSha?: string;
   filePath: string;
   side: 'new' | 'old';
   startLine: number;
@@ -518,7 +554,9 @@ async function listRefs(repoPath: string) {
         ? currentBranch
         : 'HEAD';
 
-  const suggestedMode = saved?.diffMode || (suggestedHead === WORKING_REF ? 'working' : 'three-dot');
+  const suggestedMode: DiffMode =
+    saved?.diffMode || (suggestedHead === WORKING_REF ? 'working' : 'three-dot');
+  const suggestedCommitSha = saved?.commitSha;
 
   return {
     repoPath,
@@ -530,14 +568,82 @@ async function listRefs(repoPath: string) {
     suggestedBase,
     suggestedHead,
     suggestedMode,
+    suggestedCommitSha,
   };
 }
 
-function buildDiffArgs(
+function makeScopeKey(
+  repoPath: string,
   baseRef: string,
   headRef: string,
-  diffMode: 'three-dot' | 'two-dot' | 'working'
-): { rangeArgs: string[]; includeUntracked: boolean } {
+  diffMode: DiffMode,
+  commitSha?: string
+): string {
+  if (diffMode === 'uncommitted' || diffMode === 'staged' || diffMode === 'unstaged') {
+    return `${repoPath}::mode:${diffMode}`;
+  }
+  if (diffMode === 'commit' && commitSha) {
+    return `${repoPath}::commit:${commitSha}`;
+  }
+  return `${repoPath}::${baseRef}::${headRef}`;
+}
+
+function matchesCommentScope(
+  c: ReviewComment,
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: DiffMode,
+  commitSha?: string
+): boolean {
+  if (c.repoPath !== repoPath) return false;
+  if (diffMode === 'uncommitted' || diffMode === 'staged' || diffMode === 'unstaged') {
+    return c.diffMode === diffMode;
+  }
+  if (diffMode === 'commit') {
+    return c.diffMode === 'commit' && c.commitSha === commitSha;
+  }
+  return (
+    c.baseRef === baseRef &&
+    c.headRef === headRef &&
+    c.diffMode !== 'uncommitted' &&
+    c.diffMode !== 'staged' &&
+    c.diffMode !== 'unstaged' &&
+    c.diffMode !== 'commit'
+  );
+}
+
+async function resolveCommitParent(repoPath: string, commitSha: string): Promise<string> {
+  try {
+    const { stdout } = await runGit(repoPath, ['rev-parse', '--verify', '--quiet', `${commitSha}^`]);
+    const p = stdout.trim();
+    return p || EMPTY_TREE_SHA;
+  } catch {
+    return EMPTY_TREE_SHA;
+  }
+}
+
+async function buildDiffArgs(
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: DiffMode,
+  commitSha?: string
+): Promise<{ rangeArgs: string[]; includeUntracked: boolean }> {
+  if (diffMode === 'uncommitted') {
+    return { rangeArgs: ['HEAD'], includeUntracked: true };
+  }
+  if (diffMode === 'staged') {
+    return { rangeArgs: ['--cached'], includeUntracked: false };
+  }
+  if (diffMode === 'unstaged') {
+    return { rangeArgs: [], includeUntracked: true };
+  }
+  if (diffMode === 'commit') {
+    const target = commitSha || 'HEAD';
+    const parent = await resolveCommitParent(repoPath, target);
+    return { rangeArgs: [parent, target], includeUntracked: false };
+  }
   if (diffMode === 'working' || headRef === WORKING_REF) {
     return { rangeArgs: [baseRef], includeUntracked: true };
   }
@@ -547,27 +653,94 @@ function buildDiffArgs(
   return { rangeArgs: [`${baseRef}...${headRef}`], includeUntracked: false };
 }
 
+async function getWorkingCounts(repoPath: string): Promise<WorkingCounts> {
+  try {
+    const { stdout } = await runGit(repoPath, ['status', '--porcelain', '-z']);
+    const tokens = stdout.split('\0');
+    let uncommitted = 0;
+    let staged = 0;
+    let unstaged = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 3) continue;
+      const x = entry[0];
+      const y = entry[1];
+      if (x === 'R' || x === 'C') i++; // skip original path token
+      uncommitted++;
+      if (x !== ' ' && x !== '?') staged++;
+      if ((y !== ' ' && y !== '?') || (x === '?' && y === '?')) unstaged++;
+    }
+    return { uncommitted, staged, unstaged };
+  } catch {
+    return { uncommitted: 0, staged: 0, unstaged: 0 };
+  }
+}
+
+async function getBranchCommits(
+  repoPath: string,
+  baseRef: string,
+  headRef: string
+): Promise<CommitInfo[]> {
+  const targetHead = !headRef || headRef === WORKING_REF ? 'HEAD' : headRef;
+  try {
+    const { stdout } = await runGit(repoPath, [
+      'log',
+      '-n',
+      '60',
+      '--format=%H%x1f%h%x1f%s%x1f%an%x1f%cr',
+      `${baseRef}..${targetHead}`,
+    ]);
+    return stdout
+      .split('\n')
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => {
+        const [sha, shortSha, subject, author, relativeDate] = l.split('\x1f');
+        return {
+          sha: sha || '',
+          shortSha: shortSha || (sha || '').slice(0, 7),
+          subject: subject || '',
+          author: author || '',
+          relativeDate: relativeDate || '',
+        };
+      })
+      .filter((c) => c.sha);
+  } catch {
+    return [];
+  }
+}
+
 async function getDiffSummary(
   repoPath: string,
   baseRef: string,
   headRef: string,
-  diffMode: 'three-dot' | 'two-dot' | 'working'
+  diffMode: DiffMode,
+  commitSha?: string
 ) {
-  const { rangeArgs, includeUntracked } = buildDiffArgs(baseRef, headRef, diffMode);
+  const [commits, workingCounts] = await Promise.all([
+    getBranchCommits(repoPath, baseRef, headRef),
+    getWorkingCounts(repoPath),
+  ]);
 
-  const [numstatRes, nameStatusRes, mergeBaseRes, commitsRes] = await Promise.all([
+  let activeCommitSha = commitSha;
+  if (diffMode === 'commit' && !activeCommitSha) {
+    activeCommitSha = commits[0]?.sha || 'HEAD';
+  }
+
+  const { rangeArgs, includeUntracked } = await buildDiffArgs(
+    repoPath,
+    baseRef,
+    headRef,
+    diffMode,
+    activeCommitSha
+  );
+
+  const [numstatRes, nameStatusRes, mergeBaseRes] = await Promise.all([
     runGit(repoPath, ['diff', '-M', '--numstat', '-z', ...rangeArgs]),
     runGit(repoPath, ['diff', '-M', '--name-status', '-z', ...rangeArgs]),
     headRef === WORKING_REF
       ? runGit(repoPath, ['rev-parse', '--short', baseRef]).catch(() => ({ stdout: '' }))
       : runGit(repoPath, ['merge-base', baseRef, headRef]).catch(() => ({ stdout: '' })),
-    headRef === WORKING_REF
-      ? runGit(repoPath, ['log', '--oneline', '-n', '30', `${baseRef}..HEAD`]).catch(() => ({
-          stdout: '',
-        }))
-      : runGit(repoPath, ['log', '--oneline', '-n', '30', `${baseRef}..${headRef}`]).catch(() => ({
-          stdout: '',
-        })),
   ]);
 
   // Parse --name-status -z
@@ -662,22 +835,14 @@ async function getDiffSummary(
 
   const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
   const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
-  const commits = commitsRes.stdout
-    .split('\n')
-    .map((l) => l.trim())
-    .filter(Boolean)
-    .map((l) => {
-      const sp = l.indexOf(' ');
-      return { sha: sp > 0 ? l.slice(0, sp) : l, subject: sp > 0 ? l.slice(sp + 1) : '' };
-    });
 
   // Save last selection
   const state = await loadState();
   state.lastRepoPath = repoPath;
-  state.selections[repoPath] = { baseRef, headRef, diffMode };
+  state.selections[repoPath] = { baseRef, headRef, diffMode, commitSha: activeCommitSha };
   await saveState(state);
 
-  const scopeKey = `${repoPath}::${baseRef}::${headRef}`;
+  const scopeKey = makeScopeKey(repoPath, baseRef, headRef, diffMode, activeCommitSha);
   const viewed = state.viewedFiles[scopeKey] || [];
 
   return {
@@ -685,8 +850,10 @@ async function getDiffSummary(
     baseRef,
     headRef,
     diffMode,
+    commitSha: activeCommitSha,
     mergeBase: mergeBaseRes.stdout.trim().slice(0, 10),
     commits,
+    workingCounts,
     totalFiles: files.length,
     totalAdditions,
     totalDeletions,
@@ -779,16 +946,29 @@ function parseUnifiedDiff(patch: string): {
 async function readNewSideFileLines(
   repoPath: string,
   headRef: string,
-  diffMode: 'three-dot' | 'two-dot' | 'working',
-  filePath: string
+  diffMode: DiffMode,
+  filePath: string,
+  commitSha?: string
 ): Promise<string[] | null> {
   try {
-    if (diffMode === 'working' || headRef === WORKING_REF) {
+    if (
+      diffMode === 'working' ||
+      diffMode === 'uncommitted' ||
+      diffMode === 'unstaged' ||
+      headRef === WORKING_REF
+    ) {
       const fullPath = path.join(repoPath, filePath);
       const st = await fs.stat(fullPath);
       if (st.size > 2 * 1024 * 1024) return null;
       const content = await fs.readFile(fullPath, 'utf8');
       return content.split('\n');
+    } else if (diffMode === 'staged') {
+      const { stdout } = await runGit(repoPath, ['show', `:${filePath}`], 5 * 1024 * 1024);
+      return stdout.split('\n');
+    } else if (diffMode === 'commit') {
+      const ref = commitSha || 'HEAD';
+      const { stdout } = await runGit(repoPath, ['show', `${ref}:${filePath}`], 5 * 1024 * 1024);
+      return stdout.split('\n');
     } else {
       const { stdout } = await runGit(repoPath, ['show', `${headRef}:${filePath}`], 5 * 1024 * 1024);
       return stdout.split('\n');
@@ -802,12 +982,13 @@ async function getFileDiff(
   repoPath: string,
   baseRef: string,
   headRef: string,
-  diffMode: 'three-dot' | 'two-dot' | 'working',
+  diffMode: DiffMode,
   filePath: string,
   oldPath?: string,
   status?: string,
   contextLines = 3,
-  ignoreWhitespace = false
+  ignoreWhitespace = false,
+  commitSha?: string
 ) {
   const absPath = path.join(repoPath, filePath);
 
@@ -881,7 +1062,7 @@ async function getFileDiff(
     }
   }
 
-  const { rangeArgs } = buildDiffArgs(baseRef, headRef, diffMode);
+  const { rangeArgs } = await buildDiffArgs(repoPath, baseRef, headRef, diffMode, commitSha);
   const args = ['diff', '-M', `-U${Math.max(0, Math.min(99999, contextLines))}`];
   if (ignoreWhitespace) args.push('-w');
   args.push(...rangeArgs, '--');
@@ -890,7 +1071,10 @@ async function getFileDiff(
 
   const { stdout } = await runGit(repoPath, args);
   const { hunks, isBinary, truncated } = parseUnifiedDiff(stdout);
-  const newLinesArr = status === 'D' ? null : await readNewSideFileLines(repoPath, headRef, diffMode, filePath);
+  const newLinesArr =
+    status === 'D'
+      ? null
+      : await readNewSideFileLines(repoPath, headRef, diffMode, filePath, commitSha);
 
   return {
     filePath,
@@ -916,15 +1100,22 @@ async function searchDiff(
   repoPath: string,
   baseRef: string,
   headRef: string,
-  diffMode: 'three-dot' | 'two-dot' | 'working',
+  diffMode: DiffMode,
   query: string,
   caseSensitive = false,
-  maxResults = 200
+  maxResults = 200,
+  commitSha?: string
 ): Promise<{ matches: SearchMatch[]; truncated: boolean }> {
   const needle = caseSensitive ? query : query.toLowerCase();
   if (!needle) return { matches: [], truncated: false };
 
-  const { rangeArgs, includeUntracked } = buildDiffArgs(baseRef, headRef, diffMode);
+  const { rangeArgs, includeUntracked } = await buildDiffArgs(
+    repoPath,
+    baseRef,
+    headRef,
+    diffMode,
+    commitSha
+  );
   const { stdout } = await runGit(
     repoPath,
     ['diff', '-M', '-U3', ...rangeArgs],
@@ -1031,23 +1222,40 @@ async function searchDiff(
   return { matches, truncated };
 }
 
+function formatDiffScopeLabel(
+  baseRef: string,
+  headRef: string,
+  diffMode: string,
+  commitSha?: string
+): string {
+  if (diffMode === 'uncommitted') return 'Uncommitted (HEAD -> Working Tree)';
+  if (diffMode === 'staged') return 'Staged (HEAD -> Index)';
+  if (diffMode === 'unstaged') return 'Unstaged (Index -> Working Tree)';
+  if (diffMode === 'commit' && commitSha) {
+    return `Commit ${commitSha.slice(0, 7)} (on ${headRef})`;
+  }
+  const headLabel = headRef === WORKING_REF ? 'Working Tree' : headRef;
+  const sep = diffMode === 'two-dot' ? '..' : '...';
+  return `${baseRef}${sep}${headLabel}`;
+}
+
 function formatCommentsMarkdown(
   comments: ReviewComment[],
   repoPath: string,
   baseRef: string,
   headRef: string,
-  diffMode: string
+  diffMode: string,
+  commitSha?: string
 ): string {
   const open = comments.filter((c) => c.status !== 'sent');
   const list = open.length > 0 ? open : comments;
   if (list.length === 0) return 'No review comments.';
 
-  const headLabel = headRef === WORKING_REF ? 'Working Tree' : headRef;
-  const sep = diffMode === 'two-dot' ? '..' : '...';
+  const scopeLabel = formatDiffScopeLabel(baseRef, headRef, diffMode, commitSha);
   const lines: string[] = [
     `## Branch Review Feedback`,
     `- **Repository / Worktree**: \`${repoPath}\``,
-    `- **Diff**: \`${baseRef}${sep}${headLabel}\``,
+    `- **Diff**: \`${scopeLabel}\``,
     `- **Comments**: ${list.length}`,
     '',
   ];
@@ -1151,10 +1359,13 @@ server.registerTool(
         .string()
         .optional()
         .describe('Head branch, commit ref, or "__WORKING__" for working tree.'),
-      diffMode: z
-        .enum(['three-dot', 'two-dot', 'working'])
+      diffMode: DiffModeSchema.optional().describe(
+        'Diff mode: three-dot (PR diff), two-dot (direct diff), working (branch+working), uncommitted, staged, unstaged, or commit.'
+      ),
+      commitSha: z
+        .string()
         .optional()
-        .describe('Diff comparison mode: three-dot (PR diff), two-dot (tree diff), or working.'),
+        .describe('Commit SHA to inspect when diffMode is "commit".'),
     },
     _meta: {
       ui: {
@@ -1190,26 +1401,28 @@ server.registerTool(
     const refs = await listRefs(selectedRepo);
     const baseRef = args.baseRef || refs.suggestedBase;
     const headRef = args.headRef || refs.suggestedHead;
-    const diffMode =
+    const diffMode: DiffMode =
       args.diffMode || (headRef === WORKING_REF ? 'working' : refs.suggestedMode || 'three-dot');
+    const commitSha = args.commitSha || (diffMode === 'commit' ? refs.suggestedCommitSha : undefined);
 
     let summary = null;
     let error: string | undefined;
     try {
-      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode);
+      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode, commitSha);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
 
+    const effectiveCommit = summary?.commitSha || commitSha;
     const savedState = await loadState();
     const allComments = await loadComments();
-    const comments = allComments.filter(
-      (c) => c.repoPath === selectedRepo && c.baseRef === baseRef && c.headRef === headRef
+    const comments = allComments.filter((c) =>
+      matchesCommentScope(c, selectedRepo, baseRef, headRef, diffMode, effectiveCommit)
     );
 
-    const headLabel = headRef === WORKING_REF ? 'Working Tree' : headRef;
+    const scopeLabel = formatDiffScopeLabel(baseRef, headRef, diffMode, effectiveCommit);
     const textSummary = summary
-      ? `Opened Branch Review for ${selectedRepo} (${baseRef} -> ${headLabel}, ${diffMode}): ${summary.totalFiles} files changed (+${summary.totalAdditions} -${summary.totalDeletions}), ${comments.filter((c) => c.status !== 'sent').length} open comment(s).`
+      ? `Opened Branch Review for ${selectedRepo} (${scopeLabel}): ${summary.totalFiles} files changed (+${summary.totalAdditions} -${summary.totalDeletions}), ${comments.filter((c) => c.status !== 'sent').length} open comment(s).`
       : `Opened Branch Review for ${selectedRepo}. Error loading diff: ${error}`;
 
     return {
@@ -1260,7 +1473,8 @@ server.registerTool(
       first.repoPath,
       first.baseRef,
       first.headRef,
-      first.diffMode
+      first.diffMode,
+      first.commitSha
     );
     return {
       content: [{ type: 'text', text: md }],
@@ -1325,21 +1539,22 @@ server.registerTool(
   'app_get_diff_summary',
   {
     title: 'Get Diff Summary',
-    description: 'Get changed files and stats between two refs.',
+    description: 'Get changed files and stats for the selected diff mode or commit.',
     inputSchema: {
       repoPath: z.string(),
       baseRef: z.string(),
       headRef: z.string(),
-      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, baseRef, headRef, diffMode }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha }) => {
     try {
-      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode);
+      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha);
       const allComments = await loadComments();
-      const comments = allComments.filter(
-        (c) => c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef
+      const comments = allComments.filter((c) =>
+        matchesCommentScope(c, repoPath, baseRef, headRef, diffMode, summary.commitSha)
       );
       return {
         content: [{ type: 'text', text: `${summary.totalFiles} files changed.` }],
@@ -1365,7 +1580,8 @@ server.registerTool(
       repoPath: z.string(),
       baseRef: z.string(),
       headRef: z.string(),
-      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
       filePath: z.string(),
       oldPath: z.string().optional(),
       status: z.string().optional(),
@@ -1385,7 +1601,8 @@ server.registerTool(
         args.oldPath,
         args.status,
         args.contextLines ?? 3,
-        args.ignoreWhitespace ?? false
+        args.ignoreWhitespace ?? false,
+        args.commitSha
       );
       return {
         content: [{ type: 'text', text: `Loaded diff for ${args.filePath}` }],
@@ -1406,19 +1623,20 @@ server.registerTool(
   'app_search_diff',
   {
     title: 'Search Across All Changed Files',
-    description: 'Search text across all diff hunks in the current branch comparison.',
+    description: 'Search text across all diff hunks in the current comparison.',
     inputSchema: {
       repoPath: z.string(),
       baseRef: z.string(),
       headRef: z.string(),
-      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
       query: z.string(),
       caseSensitive: z.boolean().optional(),
       maxResults: z.number().int().min(1).max(500).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, baseRef, headRef, diffMode, query, caseSensitive, maxResults }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha, query, caseSensitive, maxResults }) => {
     try {
       const res = await searchDiff(
         repoPath,
@@ -1427,7 +1645,8 @@ server.registerTool(
         diffMode,
         query,
         caseSensitive ?? false,
-        maxResults ?? 200
+        maxResults ?? 200,
+        commitSha
       );
       return {
         content: [{ type: 'text', text: `Found ${res.matches.length} match(es).` }],
@@ -1452,7 +1671,8 @@ server.registerTool(
     inputSchema: {
       repoPath: z.string(),
       headRef: z.string(),
-      diffMode: z.enum(['three-dot', 'two-dot', 'working']),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
       filePath: z.string(),
       startNewLine: z.number(),
       endNewLine: z.number(),
@@ -1460,8 +1680,17 @@ server.registerTool(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, headRef, diffMode, filePath, startNewLine, endNewLine, oldLineOffset }) => {
-    const fileLines = await readNewSideFileLines(repoPath, headRef, diffMode, filePath);
+  async ({
+    repoPath,
+    headRef,
+    diffMode,
+    commitSha,
+    filePath,
+    startNewLine,
+    endNewLine,
+    oldLineOffset,
+  }) => {
+    const fileLines = await readNewSideFileLines(repoPath, headRef, diffMode, filePath, commitSha);
     if (!fileLines) {
       return {
         content: [{ type: 'text', text: 'Could not read file lines.' }],
@@ -1496,7 +1725,8 @@ server.registerTool(
       repoPath: z.string(),
       baseRef: z.string(),
       headRef: z.string(),
-      diffMode: z.string(),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
       filePath: z.string(),
       side: z.enum(['new', 'old']),
       startLine: z.number(),
@@ -1527,6 +1757,7 @@ server.registerTool(
           baseRef: args.baseRef,
           headRef: args.headRef,
           diffMode: args.diffMode,
+          commitSha: args.commitSha,
           filePath: args.filePath,
           side: args.side,
           startLine: args.startLine,
@@ -1546,6 +1777,7 @@ server.registerTool(
         baseRef: args.baseRef,
         headRef: args.headRef,
         diffMode: args.diffMode,
+        commitSha: args.commitSha,
         filePath: args.filePath,
         side: args.side,
         startLine: args.startLine,
@@ -1559,8 +1791,15 @@ server.registerTool(
       comments.push(savedComment);
     }
     await saveComments(comments);
-    const scoped = comments.filter(
-      (c) => c.repoPath === args.repoPath && c.baseRef === args.baseRef && c.headRef === args.headRef
+    const scoped = comments.filter((c) =>
+      matchesCommentScope(
+        c,
+        args.repoPath,
+        args.baseRef,
+        args.headRef,
+        args.diffMode,
+        args.commitSha
+      )
     );
     return {
       content: [{ type: 'text', text: 'Saved comment.' }],
@@ -1578,30 +1817,33 @@ server.registerTool(
       repoPath: z.string(),
       baseRef: z.string(),
       headRef: z.string(),
+      diffMode: DiffModeSchema.optional(),
+      commitSha: z.string().optional(),
       id: z.string().optional(),
       action: z.enum(['delete_one', 'clear_scope', 'mark_sent']).default('delete_one'),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, baseRef, headRef, id, action }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha, id, action }) => {
+    const mode: DiffMode = diffMode || 'three-dot';
     let comments = await loadComments();
     if (action === 'delete_one' && id) {
       comments = comments.filter((c) => c.id !== id);
     } else if (action === 'clear_scope') {
       comments = comments.filter(
-        (c) => !(c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef)
+        (c) => !matchesCommentScope(c, repoPath, baseRef, headRef, mode, commitSha)
       );
     } else if (action === 'mark_sent') {
       const now = new Date().toISOString();
       comments = comments.map((c) =>
-        c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef
+        matchesCommentScope(c, repoPath, baseRef, headRef, mode, commitSha)
           ? { ...c, status: 'sent', updatedAt: now }
           : c
       );
     }
     await saveComments(comments);
-    const scoped = comments.filter(
-      (c) => c.repoPath === repoPath && c.baseRef === baseRef && c.headRef === headRef
+    const scoped = comments.filter((c) =>
+      matchesCommentScope(c, repoPath, baseRef, headRef, mode, commitSha)
     );
     return {
       content: [{ type: 'text', text: `Updated comments (${action}).` }],
@@ -1642,14 +1884,16 @@ server.registerTool(
       repoPath: z.string(),
       baseRef: z.string(),
       headRef: z.string(),
+      diffMode: DiffModeSchema.optional(),
+      commitSha: z.string().optional(),
       filePath: z.string(),
       viewed: z.boolean(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, baseRef, headRef, filePath, viewed }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha, filePath, viewed }) => {
     const state = await loadState();
-    const key = `${repoPath}::${baseRef}::${headRef}`;
+    const key = makeScopeKey(repoPath, baseRef, headRef, diffMode || 'three-dot', commitSha);
     const set = new Set<string>(state.viewedFiles[key] || []);
     if (viewed) set.add(filePath);
     else set.delete(filePath);

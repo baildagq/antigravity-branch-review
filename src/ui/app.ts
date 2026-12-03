@@ -22,6 +22,29 @@ interface RefItem {
   date: string;
 }
 
+type DiffMode =
+  | 'three-dot'
+  | 'two-dot'
+  | 'working'
+  | 'uncommitted'
+  | 'staged'
+  | 'unstaged'
+  | 'commit';
+
+interface CommitInfo {
+  sha: string;
+  shortSha: string;
+  subject: string;
+  author: string;
+  relativeDate: string;
+}
+
+interface WorkingCounts {
+  uncommitted: number;
+  staged: number;
+  unstaged: number;
+}
+
 interface RefsData {
   repoPath: string;
   currentBranch: string;
@@ -31,7 +54,8 @@ interface RefsData {
   tags: RefItem[];
   suggestedBase: string;
   suggestedHead: string;
-  suggestedMode: 'three-dot' | 'two-dot' | 'working';
+  suggestedMode: DiffMode;
+  suggestedCommitSha?: string;
 }
 
 interface FileSummary {
@@ -47,9 +71,11 @@ interface DiffSummary {
   repoPath: string;
   baseRef: string;
   headRef: string;
-  diffMode: 'three-dot' | 'two-dot' | 'working';
+  diffMode: DiffMode;
+  commitSha?: string;
   mergeBase: string;
-  commits: { sha: string; subject: string }[];
+  commits: CommitInfo[];
+  workingCounts?: WorkingCounts;
   totalFiles: number;
   totalAdditions: number;
   totalDeletions: number;
@@ -127,7 +153,8 @@ const state = {
   refs: null as RefsData | null,
   baseRef: '',
   headRef: '',
-  diffMode: 'three-dot' as 'three-dot' | 'two-dot' | 'working',
+  diffMode: 'three-dot' as DiffMode,
+  commitSha: '' as string,
   summary: null as DiffSummary | null,
   selectedFile: '' as string,
   fileDiffCache: new Map<string, FileDiff>(),
@@ -158,7 +185,9 @@ const state = {
   fileFilter: '',
   customPathOpen: false,
   openPicker: null as 'base' | 'head' | 'mode' | 'ctx' | null,
+  modePopoverView: 'menu' as 'menu' | 'commits',
   pickerQuery: '',
+  commitQuery: '',
   drawerOpen: false,
   draft: null as DraftAnchor | null,
   attachedToChat: false,
@@ -273,15 +302,28 @@ function computeWordHighlight(
   return { oldHtml, newHtml };
 }
 
+function describeActiveScope(): string {
+  if (state.diffMode === 'uncommitted') return 'Uncommitted (HEAD -> Working Tree)';
+  if (state.diffMode === 'staged') return 'Staged (HEAD -> Index)';
+  if (state.diffMode === 'unstaged') return 'Unstaged (Index -> Working Tree)';
+  if (state.diffMode === 'commit' && state.commitSha) {
+    const c = state.summary?.commits.find((x) => x.sha === state.commitSha);
+    return c
+      ? `Commit ${c.shortSha} ("${c.subject}") on ${state.headRef}`
+      : `Commit ${state.commitSha.slice(0, 7)} on ${state.headRef}`;
+  }
+  const headLabel = state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
+  const sep = state.diffMode === 'two-dot' ? '..' : '...';
+  return `${state.baseRef}${sep}${headLabel}`;
+}
+
 function formatCommentsForAgent(comments: ReviewComment[]): string {
   const open = comments.filter((c) => c.status !== 'sent');
   const list = open.length > 0 ? open : comments;
-  const headLabel = state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
-  const sep = state.diffMode === 'two-dot' ? '..' : '...';
   const lines: string[] = [
     `## Branch Review Feedback`,
     `- **Repository / Worktree**: \`${state.selectedRepo}\``,
-    `- **Diff**: \`${state.baseRef}${sep}${headLabel}\``,
+    `- **Diff**: \`${describeActiveScope()}\``,
     `- **Comments**: ${list.length}`,
     '',
   ];
@@ -339,7 +381,7 @@ function effectiveContextForFile(filePath: string): number {
 }
 
 function diffCacheKey(filePath: string): string {
-  return `${state.selectedRepo}::${state.baseRef}::${state.headRef}::${state.diffMode}::${state.ignoreWhitespace}::${effectiveContextForFile(filePath)}::${filePath}`;
+  return `${state.selectedRepo}::${state.baseRef}::${state.headRef}::${state.diffMode}::${state.commitSha}::${state.ignoreWhitespace}::${effectiveContextForFile(filePath)}::${filePath}`;
 }
 
 function extractCodeSnippet(filePath: string, side: 'new' | 'old', startLine: number, endLine: number): string {
@@ -368,6 +410,7 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
     state.baseRef = state.refs.suggestedBase;
     state.headRef = state.refs.suggestedHead;
     state.diffMode = state.refs.suggestedMode;
+    state.commitSha = state.refs.suggestedCommitSha || '';
   }
   if (payload.summary) {
     const sum = payload.summary as DiffSummary;
@@ -375,6 +418,7 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
     state.baseRef = sum.baseRef;
     state.headRef = sum.headRef;
     state.diffMode = sum.diffMode;
+    state.commitSha = sum.commitSha || '';
     state.viewedFiles = new Set(sum.viewedFiles || []);
   }
   if (Array.isArray(payload.comments)) {
@@ -412,6 +456,7 @@ async function selectRepo(repoPath: string) {
     state.baseRef = refs.suggestedBase;
     state.headRef = refs.suggestedHead;
     state.diffMode = refs.suggestedMode;
+    state.commitSha = refs.suggestedCommitSha || '';
     await refreshDiff();
   } catch (e) {
     state.loadingSummary = false;
@@ -439,9 +484,11 @@ async function refreshDiff() {
         baseRef: state.baseRef,
         headRef: state.headRef,
         diffMode: state.diffMode,
+        commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       }
     );
     state.summary = res.summary;
+    state.commitSha = res.summary.commitSha || '';
     state.comments = res.comments || [];
     state.viewedFiles = new Set(res.summary.viewedFiles || []);
     state.loadingSummary = false;
@@ -477,6 +524,7 @@ async function loadFileDiff(filePath: string) {
       baseRef: state.baseRef,
       headRef: state.headRef,
       diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       filePath,
       oldPath: fileInfo?.oldPath,
       status: fileInfo?.status,
@@ -527,6 +575,7 @@ async function expandGap(
       repoPath: state.selectedRepo,
       headRef: state.headRef,
       diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       filePath,
       startNewLine,
       endNewLine,
@@ -555,6 +604,7 @@ async function expandGap(
       repoPath: state.selectedRepo,
       headRef: state.headRef,
       diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       filePath,
       startNewLine,
       endNewLine,
@@ -592,6 +642,7 @@ async function saveDraftComment(body: string) {
     baseRef: state.baseRef,
     headRef: state.headRef,
     diffMode: state.diffMode,
+    commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
     filePath: d.filePath,
     side: d.side,
     startLine: d.startLine,
@@ -614,6 +665,8 @@ async function deleteCommentById(id: string) {
     repoPath: state.selectedRepo,
     baseRef: state.baseRef,
     headRef: state.headRef,
+    diffMode: state.diffMode,
+    commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
     id,
     action: 'delete_one',
   });
@@ -630,6 +683,8 @@ async function clearAllScopeComments() {
     repoPath: state.selectedRepo,
     baseRef: state.baseRef,
     headRef: state.headRef,
+    diffMode: state.diffMode,
+    commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
     action: 'clear_scope',
   });
   state.comments = res.comments || [];
@@ -692,6 +747,8 @@ async function sendCommentsToAgent() {
       repoPath: state.selectedRepo,
       baseRef: state.baseRef,
       headRef: state.headRef,
+      diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       action: 'mark_sent',
     });
     state.comments = upd.comments || [];
@@ -757,6 +814,8 @@ async function toggleFileViewed(filePath: string) {
       repoPath: state.selectedRepo,
       baseRef: state.baseRef,
       headRef: state.headRef,
+      diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       filePath,
       viewed: next,
     });
@@ -920,6 +979,7 @@ async function runGlobalSearch() {
       baseRef: state.baseRef,
       headRef: state.headRef,
       diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
       query: q,
       caseSensitive: state.searchCaseSensitive,
       maxResults: 200,
@@ -1277,7 +1337,7 @@ function renderRefPopoverHtml(which: 'base' | 'head'): string {
   `;
 }
 
-const DIFF_MODE_OPTIONS: {
+const BRANCH_MODE_OPTIONS: {
   value: 'three-dot' | 'two-dot' | 'working';
   label: string;
   gitSyntax: string;
@@ -1300,12 +1360,54 @@ const DIFF_MODE_OPTIONS: {
   },
   {
     value: 'working',
-    label: 'Working Tree',
+    label: 'Branch + Working',
     gitSyntax: 'base → working',
-    descEn: 'Compare Base against working tree (includes uncommitted & untracked files)',
-    descZh: '对比 Base 到当前工作区（含未提交、暂存与未跟踪文件）',
+    descEn: 'Compare Base against working tree (branch commits + uncommitted files)',
+    descZh: '对比 Base 到当前工作区（含分支提交与未提交改动）',
   },
 ];
+
+const WORKING_MODE_OPTIONS: {
+  value: 'uncommitted' | 'staged' | 'unstaged';
+  label: string;
+  labelZh: string;
+  gitSyntax: string;
+  countKey: keyof WorkingCounts;
+}[] = [
+  {
+    value: 'uncommitted',
+    label: 'Uncommitted',
+    labelZh: '未提交 (全部)',
+    gitSyntax: 'HEAD → wt',
+    countKey: 'uncommitted',
+  },
+  {
+    value: 'unstaged',
+    label: 'Unstaged',
+    labelZh: '未暂存',
+    gitSyntax: 'idx → wt',
+    countKey: 'unstaged',
+  },
+  {
+    value: 'staged',
+    label: 'Staged',
+    labelZh: '已暂存',
+    gitSyntax: 'HEAD → idx',
+    countKey: 'staged',
+  },
+];
+
+function getActiveModeLabel(): string {
+  if (state.diffMode === 'uncommitted') return 'Uncommitted';
+  if (state.diffMode === 'staged') return 'Staged';
+  if (state.diffMode === 'unstaged') return 'Unstaged';
+  if (state.diffMode === 'commit') {
+    const short = state.commitSha ? state.commitSha.slice(0, 7) : 'HEAD';
+    return `Commit ${short}`;
+  }
+  const found = BRANCH_MODE_OPTIONS.find((o) => o.value === state.diffMode);
+  return found ? found.label : 'PR Diff';
+}
 
 const CONTEXT_PRESETS: { value: number; label: string; hint: string }[] = [
   { value: 3, label: '3 lines', hint: 'Git default' },
@@ -1346,7 +1448,82 @@ function renderCtxPopoverHtml(): string {
 
 function renderModePopoverHtml(): string {
   if (state.openPicker !== 'mode') return '';
-  const items = DIFF_MODE_OPTIONS.map((opt) => {
+
+  const commits = state.summary?.commits || [];
+  const counts = state.summary?.workingCounts || { uncommitted: 0, staged: 0, unstaged: 0 };
+
+  if (state.modePopoverView === 'commits') {
+    const q = state.commitQuery.trim().toLowerCase();
+    const filtered = q
+      ? commits.filter(
+          (c) =>
+            c.subject.toLowerCase().includes(q) ||
+            c.shortSha.toLowerCase().includes(q) ||
+            c.author.toLowerCase().includes(q)
+        )
+      : commits;
+
+    const listHtml = filtered
+      .map((c) => {
+        const active = state.diffMode === 'commit' && state.commitSha === c.sha ? 'active' : '';
+        return `
+          <div class="commit-item ${active}" data-pick-commit="${esc(c.sha)}" title="${esc(
+            `${c.shortSha} · ${c.subject} (${c.author}, ${c.relativeDate})`
+          )}">
+            <div class="commit-item-main">
+              <span class="commit-item-subject">${esc(c.subject || '(no message)')}</span>
+              <span class="commit-item-sub">${esc(c.shortSha)} · ${esc(c.author)}</span>
+            </div>
+            <span class="commit-item-date">${esc(c.relativeDate)}</span>
+          </div>
+        `;
+      })
+      .join('');
+
+    return `
+      <div class="ref-popover mode-popover commits-view" id="mode-popover">
+        <div class="commit-pop-head">
+          <button class="btn" id="btn-commits-back" style="height:26px;padding:0 7px;">←</button>
+          <input type="text" id="commit-search-input" value="${esc(state.commitQuery)}" placeholder="${
+            state.isZh
+              ? `筛选分支提交 (${commits.length})…`
+              : `Filter branch commits (${commits.length})…`
+          }" />
+        </div>
+        <div class="ref-popover-list" style="max-height:320px;padding:4px;">
+          ${
+            listHtml ||
+            `<div class="empty-state" style="padding:18px">${
+              commits.length === 0
+                ? state.isZh
+                  ? `${esc(state.baseRef)}..${esc(state.headRef)} 之间没有独立提交`
+                  : `No commits between ${esc(state.baseRef)} and ${esc(state.headRef)}`
+                : state.isZh
+                  ? '没有匹配的提交'
+                  : 'No matching commits'
+            }</div>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  const workingRows = WORKING_MODE_OPTIONS.map((opt) => {
+    const active = state.diffMode === opt.value ? 'active' : '';
+    const check = state.diffMode === opt.value ? '✓ ' : '';
+    const cnt = counts[opt.countKey] || 0;
+    return `
+      <div class="mode-row-item ${active}" data-pick-mode="${opt.value}">
+        <span class="mode-row-left">${check}${esc(opt.label)}</span>
+        <span class="mode-row-right">
+          <span class="mode-option-git">${esc(opt.gitSyntax)}</span>
+          <span class="count-pill ${cnt > 0 ? 'nonzero' : ''}">${cnt}</span>
+        </span>
+      </div>
+    `;
+  }).join('');
+
+  const branchRows = BRANCH_MODE_OPTIONS.map((opt) => {
     const active = state.diffMode === opt.value ? 'active' : '';
     const check = state.diffMode === opt.value ? '✓ ' : '';
     const desc = state.isZh ? opt.descZh : opt.descEn;
@@ -1361,11 +1538,59 @@ function renderModePopoverHtml(): string {
     `;
   }).join('');
 
+  const committedActive = state.diffMode === 'commit' ? 'active' : '';
+  const committedCheck = state.diffMode === 'commit' ? '✓ ' : '';
+
   return `
     <div class="ref-popover mode-popover" id="mode-popover">
-      <div class="ref-popover-list" style="padding:5px;">
-        ${items}
+      <div class="ref-popover-list" style="max-height:380px;padding:5px;">
+        <div class="ref-group-label">${state.isZh ? '未提交改动 (对比 HEAD)' : 'Working Tree (vs HEAD)'}</div>
+        ${workingRows}
+        <div class="popover-divider"></div>
+        <div class="mode-row-item ${committedActive}" id="btn-open-commits">
+          <span class="mode-row-left">${committedCheck}${state.isZh ? 'Committed (按历史提交查看)' : 'Committed (per commit)'}</span>
+          <span class="mode-row-right">
+            <span class="count-pill ${commits.length > 0 ? 'nonzero' : ''}">${commits.length}</span>
+            <span>▸</span>
+          </span>
+        </div>
+        <div class="popover-divider"></div>
+        <div class="ref-group-label">${state.isZh ? '分支整体对比' : 'Branch Comparison'}</div>
+        ${branchRows}
       </div>
+    </div>
+  `;
+}
+
+function renderCommitBannerHtml(): string {
+  if (state.diffMode !== 'commit' || !state.summary) return '';
+  const commits = state.summary.commits || [];
+  const idx = commits.findIndex((c) => c.sha === state.commitSha);
+  const cur = idx >= 0 ? commits[idx] : null;
+  const hasOlder = idx >= 0 && idx < commits.length - 1;
+  const hasNewer = idx > 0;
+  const posLabel = idx >= 0 ? `${idx + 1} / ${commits.length}` : 'Commit';
+  const shortSha = cur?.shortSha || (state.commitSha ? state.commitSha.slice(0, 7) : 'HEAD');
+  const subject = cur?.subject || '';
+  const meta = cur ? `${cur.author} · ${cur.relativeDate}` : '';
+
+  return `
+    <div class="commit-banner">
+      <button class="btn" id="btn-banner-commits" title="${
+        state.isZh ? '切换分支中的其他提交' : 'Switch to another commit'
+      }">Commit ${esc(posLabel)} ▾</button>
+      <span class="commit-banner-sha">${esc(shortSha)}</span>
+      <span class="commit-banner-subject" title="${esc(subject)}">${esc(subject)}</span>
+      ${meta ? `<span class="commit-banner-meta">${esc(meta)}</span>` : ''}
+      <button class="btn" id="btn-commit-older" ${hasOlder ? '' : 'disabled'} title="${
+        state.isZh ? '查看更早的一个提交' : 'Older commit'
+      }">‹ ${state.isZh ? '更早' : 'Older'}</button>
+      <button class="btn" id="btn-commit-newer" ${hasNewer ? '' : 'disabled'} title="${
+        state.isZh ? '查看更新的一个提交' : 'Newer commit'
+      }">${state.isZh ? '更新' : 'Newer'} ›</button>
+      <button class="btn" id="btn-commit-back-branch">${
+        state.isZh ? '回到分支全量' : 'All Branch'
+      }</button>
     </div>
   `;
 }
@@ -1384,8 +1609,11 @@ function renderHeader() {
 
   const headDisplay =
     state.diffMode === 'working' || state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
-  const activeModeObj =
-    DIFF_MODE_OPTIONS.find((o) => o.value === state.diffMode) || DIFF_MODE_OPTIONS[0];
+  const isWorkingOnly =
+    state.diffMode === 'uncommitted' ||
+    state.diffMode === 'staged' ||
+    state.diffMode === 'unstaged';
+  const commitsCount = state.summary?.commits?.length || 0;
   const statsHtml = state.summary
     ? `<span class="stats-pill">
          <span>${state.summary.totalFiles} files</span>
@@ -1418,7 +1646,7 @@ function renderHeader() {
     </div>
     <div class="toolbar-row">
       <div class="ref-picker-wrap">
-        <button class="ref-trigger" id="btn-pick-base" title="Base ref: ${esc(state.baseRef)}">
+        <button class="ref-trigger" id="btn-pick-base" title="Base ref: ${esc(state.baseRef)}" ${isWorkingOnly ? 'style="opacity:0.55"' : ''}>
           <span class="ref-trigger-prefix">base:</span>
           <span class="ref-trigger-val">${esc(state.baseRef || 'select')}</span>
           <span class="ref-trigger-caret">▾</span>
@@ -1426,24 +1654,34 @@ function renderHeader() {
         ${renderRefPopoverHtml('base')}
       </div>
       <div class="ref-picker-wrap">
-        <button class="ref-trigger" id="btn-pick-mode" title="${esc(activeModeObj.label)} (${esc(activeModeObj.gitSyntax)})">
-          <span class="ref-trigger-val">${esc(activeModeObj.label)}</span>
+        <button class="ref-trigger ${isWorkingOnly || state.diffMode === 'commit' ? 'btn-active' : ''}" id="btn-pick-mode" title="${esc(describeActiveScope())}">
+          <span class="ref-trigger-val">${esc(getActiveModeLabel())}</span>
           <span class="ref-trigger-caret">▾</span>
         </button>
         ${renderModePopoverHtml()}
       </div>
       <div class="ref-picker-wrap">
-        <button class="ref-trigger" id="btn-pick-head" title="Head ref: ${esc(headDisplay)}">
+        <button class="ref-trigger" id="btn-pick-head" title="Head ref: ${esc(headDisplay)}" ${isWorkingOnly ? 'style="opacity:0.55"' : ''}>
           <span class="ref-trigger-prefix">head:</span>
           <span class="ref-trigger-val">${esc(headDisplay || 'select')}</span>
           <span class="ref-trigger-caret">▾</span>
         </button>
         ${renderRefPopoverHtml('head')}
       </div>
-      <button class="btn btn-icon" id="btn-swap" title="Swap Base and Head" ${state.diffMode === 'working' ? 'disabled' : ''}>⇄</button>
+      <button class="btn btn-icon" id="btn-swap" title="Swap Base and Head" ${
+        state.diffMode === 'working' || isWorkingOnly ? 'disabled' : ''
+      }>⇄</button>
+      ${
+        commitsCount > 0 && state.diffMode !== 'commit'
+          ? `<button class="btn" id="btn-quick-commits" title="${
+              state.isZh ? '按提交逐个查看当前分支历史' : 'Inspect branch commits one by one'
+            }">Commits (${commitsCount}) ▾</button>`
+          : ''
+      }
       <div class="spacer"></div>
       ${statsHtml}
     </div>
+    ${renderCommitBannerHtml()}
     <div class="custom-path-bar ${state.customPathOpen ? 'open' : ''}" id="custom-path-bar">
       <input type="text" id="custom-path-input" placeholder="/path/to/your/repo-or-worktree" />
       <button class="btn btn-primary" id="btn-add-path">Open</button>
@@ -1543,6 +1781,10 @@ function renderHeader() {
     ev.stopPropagation();
     state.openPicker = state.openPicker === which ? null : which;
     state.pickerQuery = '';
+    if (which === 'mode') {
+      state.modePopoverView = 'menu';
+      state.commitQuery = '';
+    }
     renderHeader();
     if (state.openPicker === 'base' || state.openPicker === 'head') {
       const inp = document.getElementById('ref-popover-search') as HTMLInputElement | null;
@@ -1554,6 +1796,75 @@ function renderHeader() {
   el.querySelector('#btn-pick-mode')?.addEventListener('click', (ev) => togglePicker('mode', ev));
   el.querySelector('#btn-pick-head')?.addEventListener('click', (ev) => togglePicker('head', ev));
   el.querySelector('#btn-pick-ctx')?.addEventListener('click', (ev) => togglePicker('ctx', ev));
+
+  const openCommitsPopover = (ev: Event) => {
+    ev.stopPropagation();
+    state.openPicker = 'mode';
+    state.modePopoverView = 'commits';
+    state.commitQuery = '';
+    renderHeader();
+    (document.getElementById('commit-search-input') as HTMLInputElement | null)?.focus();
+  };
+
+  el.querySelector('#btn-quick-commits')?.addEventListener('click', openCommitsPopover);
+  el.querySelector('#btn-banner-commits')?.addEventListener('click', openCommitsPopover);
+  el.querySelector('#btn-open-commits')?.addEventListener('click', openCommitsPopover);
+
+  el.querySelector('#btn-commits-back')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    state.modePopoverView = 'menu';
+    renderHeader();
+  });
+
+  el.querySelector('#mode-popover')?.addEventListener('click', (ev) => ev.stopPropagation());
+
+  const commitSearch = el.querySelector('#commit-search-input') as HTMLInputElement | null;
+  commitSearch?.addEventListener('click', (ev) => ev.stopPropagation());
+  commitSearch?.addEventListener('input', () => {
+    state.commitQuery = commitSearch.value;
+    const pos = commitSearch.selectionStart;
+    renderHeader();
+    const nextInp = document.getElementById('commit-search-input') as HTMLInputElement | null;
+    if (nextInp) {
+      nextInp.focus();
+      if (pos !== null) nextInp.setSelectionRange(pos, pos);
+    }
+  });
+  commitSearch?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      state.openPicker = null;
+      renderHeader();
+    }
+  });
+
+  el.querySelectorAll('[data-pick-commit]').forEach((item) => {
+    item.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const sha = item.getAttribute('data-pick-commit');
+      if (!sha) return;
+      state.openPicker = null;
+      state.diffMode = 'commit';
+      state.commitSha = sha;
+      refreshDiff();
+    });
+  });
+
+  const stepCommit = (delta: number) => {
+    const commits = state.summary?.commits || [];
+    const idx = commits.findIndex((c) => c.sha === state.commitSha);
+    const next = idx + delta;
+    if (idx < 0 || next < 0 || next >= commits.length) return;
+    state.commitSha = commits[next].sha;
+    refreshDiff();
+  };
+
+  el.querySelector('#btn-commit-older')?.addEventListener('click', () => stepCommit(1));
+  el.querySelector('#btn-commit-newer')?.addEventListener('click', () => stepCommit(-1));
+  el.querySelector('#btn-commit-back-branch')?.addEventListener('click', () => {
+    state.diffMode = 'three-dot';
+    state.commitSha = '';
+    refreshDiff();
+  });
 
   const applyContextLines = async (val: number) => {
     const clamped = Math.max(0, Math.min(99999, Math.floor(val)));
@@ -1594,15 +1905,16 @@ function renderHeader() {
     }
   });
 
-  el.querySelectorAll('.mode-option').forEach((opt) => {
+  el.querySelectorAll('[data-pick-mode]').forEach((opt) => {
     opt.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const val = opt.getAttribute('data-pick-mode') as 'three-dot' | 'two-dot' | 'working' | null;
+      const val = opt.getAttribute('data-pick-mode') as DiffMode | null;
       if (!val) return;
       state.openPicker = null;
       state.diffMode = val;
-      if (state.diffMode === 'working') {
-        state.headRef = WORKING_REF;
+      if (val !== 'commit') state.commitSha = '';
+      if (val === 'working') {
+        // Keep headRef as branch name so commits list stays valid; server handles working tree
       } else if (state.headRef === WORKING_REF) {
         state.headRef = state.refs?.currentBranch || 'HEAD';
       }
@@ -1615,12 +1927,29 @@ function renderHeader() {
     state.pickerQuery = '';
     if (which === 'base') {
       state.baseRef = val;
+      if (
+        state.diffMode === 'uncommitted' ||
+        state.diffMode === 'staged' ||
+        state.diffMode === 'unstaged' ||
+        state.diffMode === 'commit'
+      ) {
+        state.diffMode = 'three-dot';
+        state.commitSha = '';
+      }
     } else {
       state.headRef = val;
       if (val === WORKING_REF) {
         state.diffMode = 'working';
-      } else if (state.diffMode === 'working') {
+        state.commitSha = '';
+      } else if (
+        state.diffMode === 'working' ||
+        state.diffMode === 'uncommitted' ||
+        state.diffMode === 'staged' ||
+        state.diffMode === 'unstaged' ||
+        state.diffMode === 'commit'
+      ) {
         state.diffMode = 'three-dot';
+        state.commitSha = '';
       }
     }
     refreshDiff();
@@ -2261,7 +2590,7 @@ function renderDiffPane() {
   }
 
   if (state.summary.files.length === 0) {
-    el.innerHTML = `<div class="empty-state"><h3>No differences found</h3><p><code>${esc(state.baseRef)}</code> and <code>${esc(state.headRef === WORKING_REF ? 'Working Tree' : state.headRef)}</code> have no file changes.</p></div>`;
+    el.innerHTML = `<div class="empty-state"><h3>No differences found</h3><p><code>${esc(describeActiveScope())}</code> has no file changes.</p></div>`;
     return;
   }
 

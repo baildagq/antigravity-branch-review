@@ -13,10 +13,10 @@ Antigravity's built-in Review pane focuses on uncommitted working-tree edits or 
 ## Features
 
 - **Project & Worktree Aware**: Reads active Project folders via MCP `roots/list` and expands their `git worktree list`, plus a `+` button to add any local repository/worktree path.
-- **Three Comparison Modes**:
-  - **PR Diff** (`base...head`): Changes introduced on `head` since the merge-base with `base` (GitHub PR semantics).
-  - **Direct Diff** (`base..head`): Direct snapshot comparison between `base` and `head`.
-  - **Working Tree** (`base → working`): Includes committed, staged, unstaged, and untracked changes against `base`.
+- **Flexible Diff Scopes**:
+  - **Working Tree (vs HEAD)**: Inspect **Uncommitted** (all), **Unstaged**, or **Staged** changes independently with live file counts.
+  - **Per-Commit History (`Committed`)**: Browse and filter every commit on the current feature branch since `base`, inspect any single commit's diff, and step through commits with `Older` / `Newer` controls.
+  - **Branch Comparison**: **PR Diff** (`base...head`), **Direct Diff** (`base..head`), and **Branch + Working** (`base → working`).
 - **Searchable Branch & Ref Picker**: Filter local branches, remote branches, tags, or enter any commit SHA directly.
 - **Directory Tree & Flat List Views**: Switch between a VS Code / GitHub-style compact folder tree (with collapse/expand all) and a flat file list, complete with filename filtering, `M/A/D/R/U` status badges, `+/-` stats, comment counters, and persistent **Viewed** checkmarks.
 - **Rich Diff Viewer**:
