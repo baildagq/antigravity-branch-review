@@ -10,6 +10,12 @@
     "Compare my current feature branch against main in Branch Review",
     "Read my pending Branch Review comments and address them"
   ],
+  "author": {
+    "name": "baildagq",
+    "url": "https://github.com/baildagq"
+  },
+  "homepage": "https://github.com/baildagq/antigravity-branch-review#readme",
+  "repository": "https://github.com/baildagq/antigravity-branch-review",
   "license": "MIT",
   "keywords": [
     "git",
@@ -17,6 +23,8 @@
     "code-review",
     "branch",
     "worktree",
+    "markdown",
+    "katex",
     "mcp-app"
   ]
 }

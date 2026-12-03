@@ -4,6 +4,12 @@
   "description": "Antigravity MCP App plugin for reviewing arbitrary Git branch & worktree diffs with inline comments synced back to chat.",
   "private": true,
   "type": "module",
+  "author": "baildagq",
+  "homepage": "https://github.com/baildagq/antigravity-branch-review#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/baildagq/antigravity-branch-review.git"
+  },
   "license": "MIT",
   "scripts": {
     "build:server": "esbuild src/server.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/server.mjs --banner:js=\"import { createRequire } from 'module'; const require = createRequire(import.meta.url);\"",

@@ -34,6 +34,11 @@ Antigravity's built-in Review pane focuses on uncommitted working-tree edits or 
   - **Copy**: Copies formatted Markdown feedback to the clipboard
 - **Automatic Theme & Locale**: Adapts seamlessly to Antigravity Light/Dark themes and host locale (English / 中文).
 
+## Prerequisites
+
+- **Git** installed and available in `PATH`
+- **Google Antigravity App** (`v2.34.0+` for interactive MCP App side-panel UI; Antigravity CLI also works in plain-text tool mode)
+
 ## Installation
 
 Pre-built self-contained bundles (`dist/server.mjs` and `dist/app.html`) are committed to this repository, so **no `npm install` or build step is required** to use the plugin.
@@ -41,7 +46,7 @@ Pre-built self-contained bundles (`dist/server.mjs` and `dist/app.html`) are com
 ### Option 1: Clone directly into Antigravity plugins (no restart required)
 
 ```bash
-git clone https://github.com/<your-username>/antigravity-branch-review ~/.gemini/config/plugins/branch-review
+git clone https://github.com/baildagq/antigravity-branch-review ~/.gemini/config/plugins/branch-review
 ```
 
 Antigravity discovers the plugin automatically. Open any conversation and click **`+` → Branch Review** in the side panel (or ask the agent to *"Open Branch Review"*).
@@ -49,9 +54,16 @@ Antigravity discovers the plugin automatically. Open any conversation and click 
 ### Option 2: Install via Antigravity CLI
 
 ```bash
-git clone https://github.com/<your-username>/antigravity-branch-review
+git clone https://github.com/baildagq/antigravity-branch-review
 agy plugin install ./antigravity-branch-review
 ```
+
+## Privacy & Security
+
+- **100% Local**: Runs as a local `stdio` MCP server on your machine — zero code, diffs, or review comments are ever sent to external servers.
+- **Zero External Assets**: All UI code and KaTeX `.woff2` fonts are bundled inline into `dist/app.html`, running cleanly under Antigravity's default strict `default-src 'none'` CSP.
+- **Safe Git Invocation**: All Git commands execute via `execFile` with explicit argument arrays (no shell interpolation).
+- **Scoped Persistence**: Preferences, viewed-file state, and inline comments are stored locally under Antigravity's `${PLUGIN_DATA}` directory only.
 
 ## Development
 
