@@ -36713,7 +36713,8 @@ async function loadState() {
     customRepos: Array.isArray(s.customRepos) ? s.customRepos : [],
     selections: s.selections && typeof s.selections === "object" ? s.selections : {},
     viewedFiles: s.viewedFiles && typeof s.viewedFiles === "object" ? s.viewedFiles : {},
-    contextLines: typeof s.contextLines === "number" ? s.contextLines : 10
+    contextLines: typeof s.contextLines === "number" ? s.contextLines : 10,
+    sidebarWidth: typeof s.sidebarWidth === "number" ? s.sidebarWidth : 245
   };
 }
 async function saveState(state) {
@@ -37706,7 +37707,10 @@ server.registerTool(
         refs,
         summary,
         comments,
-        prefs: { contextLines: savedState.contextLines ?? 10 },
+        prefs: {
+          contextLines: savedState.contextLines ?? 10,
+          sidebarWidth: savedState.sidebarWidth ?? 245
+        },
         error: error62
       }
     };
@@ -38109,21 +38113,30 @@ server.registerTool(
   "app_save_prefs",
   {
     title: "Save UI Preferences",
-    description: "Persist Branch Review UI preferences such as default context lines.",
+    description: "Persist Branch Review UI preferences such as default context lines and sidebar width.",
     inputSchema: {
-      contextLines: external_exports.number().int().min(0).max(99999).optional()
+      contextLines: external_exports.number().int().min(0).max(99999).optional(),
+      sidebarWidth: external_exports.number().int().min(160).max(800).optional()
     },
     _meta: APP_ONLY_META
   },
-  async ({ contextLines }) => {
+  async ({ contextLines, sidebarWidth }) => {
     const state = await loadState();
     if (typeof contextLines === "number") {
       state.contextLines = contextLines;
     }
+    if (typeof sidebarWidth === "number") {
+      state.sidebarWidth = sidebarWidth;
+    }
     await saveState(state);
     return {
       content: [{ type: "text", text: "Saved preferences." }],
-      structuredContent: { prefs: { contextLines: state.contextLines ?? 10 } }
+      structuredContent: {
+        prefs: {
+          contextLines: state.contextLines ?? 10,
+          sidebarWidth: state.sidebarWidth ?? 245
+        }
+      }
     };
   }
 );

@@ -182,6 +182,7 @@ const state = {
   globalSearchRanQuery: '',
   pendingJump: null as { filePath: string; side: 'new' | 'old'; line: number } | null,
   sidebarOpen: true,
+  sidebarWidth: 245,
   fileFilter: '',
   customPathOpen: false,
   openPicker: null as 'base' | 'head' | 'mode' | 'ctx' | null,
@@ -424,9 +425,12 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
   if (Array.isArray(payload.comments)) {
     state.comments = payload.comments as ReviewComment[];
   }
-  const prefs = payload.prefs as { contextLines?: number } | undefined;
+  const prefs = payload.prefs as { contextLines?: number; sidebarWidth?: number } | undefined;
   if (typeof prefs?.contextLines === 'number') {
     state.contextLines = prefs.contextLines;
+  }
+  if (typeof prefs?.sidebarWidth === 'number') {
+    state.sidebarWidth = prefs.sidebarWidth;
   }
   state.error = typeof payload.error === 'string' ? payload.error : '';
   state.fileDiffCache.clear();
@@ -824,6 +828,72 @@ async function toggleFileViewed(filePath: string) {
   }
 }
 
+function applySidebarWidth() {
+  const sidebar = document.getElementById('sidebar');
+  const resizer = document.getElementById('sidebar-resizer');
+  if (sidebar) {
+    sidebar.style.width = `${state.sidebarWidth}px`;
+  }
+  if (resizer) {
+    resizer.classList.toggle('collapsed', !state.sidebarOpen);
+  }
+}
+
+function setupSidebarResizer() {
+  const resizer = document.getElementById('sidebar-resizer');
+  const sidebar = document.getElementById('sidebar');
+  if (!resizer || !sidebar) return;
+
+  let dragging = false;
+  let startX = 0;
+  let startWidth = state.sidebarWidth;
+
+  const clampWidth = (w: number) => {
+    const maxW = Math.max(260, Math.min(680, Math.floor(window.innerWidth * 0.65)));
+    return Math.max(170, Math.min(maxW, Math.round(w)));
+  };
+
+  resizer.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    ev.preventDefault();
+    dragging = true;
+    startX = ev.clientX;
+    startWidth = sidebar.getBoundingClientRect().width || state.sidebarWidth;
+    resizer.classList.add('dragging');
+    document.body.classList.add('resizing');
+    resizer.setPointerCapture(ev.pointerId);
+  });
+
+  resizer.addEventListener('pointermove', (ev) => {
+    if (!dragging) return;
+    const nextW = clampWidth(startWidth + (ev.clientX - startX));
+    state.sidebarWidth = nextW;
+    sidebar.style.width = `${nextW}px`;
+  });
+
+  const finishDrag = (ev: PointerEvent) => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove('dragging');
+    document.body.classList.remove('resizing');
+    try {
+      resizer.releasePointerCapture(ev.pointerId);
+    } catch {
+      // ignore
+    }
+    callTool('app_save_prefs', { sidebarWidth: state.sidebarWidth }).catch(() => {});
+  };
+
+  resizer.addEventListener('pointerup', finishDrag);
+  resizer.addEventListener('pointercancel', finishDrag);
+
+  resizer.addEventListener('dblclick', () => {
+    state.sidebarWidth = 245;
+    applySidebarWidth();
+    callTool('app_save_prefs', { sidebarWidth: state.sidebarWidth }).catch(() => {});
+  });
+}
+
 // Rendering
 function renderShell() {
   const root = document.getElementById('app')!;
@@ -831,6 +901,7 @@ function renderShell() {
     <div class="header" id="header"></div>
     <div class="workspace">
       <aside class="sidebar" id="sidebar"></aside>
+      <div class="sidebar-resizer" id="sidebar-resizer" title="Drag to resize · Double-click to reset"></div>
       <div class="diff-pane">
         <div id="search-host"></div>
         <main class="diff-pane" id="diff-pane"></main>
@@ -841,6 +912,8 @@ function renderShell() {
       <div class="drawer" id="drawer"></div>
     </div>
   `;
+  applySidebarWidth();
+  setupSidebarResizer();
 }
 
 // --- In-file & Global Diff Search ---
@@ -2139,6 +2212,7 @@ function renderSidebar() {
   const el = document.getElementById('sidebar');
   if (!el) return;
   el.classList.toggle('collapsed', !state.sidebarOpen);
+  applySidebarWidth();
   if (!state.sidebarOpen) return;
 
   const files = state.summary?.files || [];
