@@ -1,5 +1,7 @@
 # Branch Review for Antigravity
 
+**English** | [简体中文](./README.zh-CN.md)
+
 An interactive **MCP App** side-panel plugin for **Google Antigravity** that lets you review arbitrary Git branch, commit, or worktree diffs right next to your conversation — and send line-level or multi-line inline comments directly back to the agent.
 
 ## Why Branch Review?
