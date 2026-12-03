@@ -112,6 +112,14 @@ interface DraftAnchor {
   initialBody?: string;
 }
 
+interface SearchMatch {
+  filePath: string;
+  lineType: 'add' | 'del' | 'context';
+  oldLine: number | null;
+  newLine: number | null;
+  content: string;
+}
+
 // Application state
 const state = {
   repos: [] as RepoInfo[],
@@ -131,8 +139,21 @@ const state = {
   viewMode: 'unified' as 'unified' | 'split',
   fileViewMode: 'tree' as 'tree' | 'list',
   collapsedDirs: new Set<string>(),
+  expandedFullFiles: new Set<string>(),
   ignoreWhitespace: false,
   contextLines: 10,
+  searchOpen: false,
+  searchScope: 'file' as 'file' | 'all',
+  searchQuery: '',
+  searchCaseSensitive: false,
+  searchHitIndex: 0,
+  searchHitCount: 0,
+  globalSearchLoading: false,
+  globalSearchResults: [] as SearchMatch[],
+  globalSearchTruncated: false,
+  globalSearchError: '',
+  globalSearchRanQuery: '',
+  pendingJump: null as { filePath: string; side: 'new' | 'old'; line: number } | null,
   sidebarOpen: true,
   fileFilter: '',
   customPathOpen: false,
@@ -313,8 +334,12 @@ async function callTool<T = Record<string, unknown>>(
   return (res.structuredContent || {}) as T;
 }
 
+function effectiveContextForFile(filePath: string): number {
+  return state.expandedFullFiles.has(filePath) ? 99999 : state.contextLines;
+}
+
 function diffCacheKey(filePath: string): string {
-  return `${state.selectedRepo}::${state.baseRef}::${state.headRef}::${state.diffMode}::${state.ignoreWhitespace}::${state.contextLines}::${filePath}`;
+  return `${state.selectedRepo}::${state.baseRef}::${state.headRef}::${state.diffMode}::${state.ignoreWhitespace}::${effectiveContextForFile(filePath)}::${filePath}`;
 }
 
 function extractCodeSnippet(filePath: string, side: 'new' | 'old', startLine: number, endLine: number): string {
@@ -400,6 +425,10 @@ async function refreshDiff() {
   state.loadingSummary = true;
   state.error = '';
   state.fileDiffCache.clear();
+  state.expandedFullFiles.clear();
+  state.globalSearchResults = [];
+  state.globalSearchRanQuery = '';
+  state.globalSearchError = '';
   state.draft = null;
   renderAll();
   try {
@@ -451,7 +480,7 @@ async function loadFileDiff(filePath: string) {
       filePath,
       oldPath: fileInfo?.oldPath,
       status: fileInfo?.status,
-      contextLines: state.contextLines,
+      contextLines: effectiveContextForFile(filePath),
       ignoreWhitespace: state.ignoreWhitespace,
     });
     state.fileDiffCache.set(key, diff);
@@ -743,13 +772,417 @@ function renderShell() {
     <div class="header" id="header"></div>
     <div class="workspace">
       <aside class="sidebar" id="sidebar"></aside>
-      <main class="diff-pane" id="diff-pane"></main>
+      <div class="diff-pane">
+        <div id="search-host"></div>
+        <main class="diff-pane" id="diff-pane"></main>
+      </div>
     </div>
     <div class="review-bar" id="review-bar"></div>
     <div class="drawer-backdrop" id="drawer-backdrop">
       <div class="drawer" id="drawer"></div>
     </div>
   `;
+}
+
+// --- In-file & Global Diff Search ---
+function clearInFileHighlights(container: Element) {
+  const marks = container.querySelectorAll('mark.search-hit');
+  marks.forEach((m) => {
+    const parent = m.parentNode;
+    if (!parent) return;
+    parent.replaceChild(document.createTextNode(m.textContent || ''), m);
+    parent.normalize();
+  });
+}
+
+function updateSearchCountBadge() {
+  const el = document.getElementById('search-count');
+  if (!el) return;
+  if (!state.searchQuery.trim()) {
+    el.textContent = '';
+    return;
+  }
+  if (state.searchScope === 'file') {
+    el.textContent =
+      state.searchHitCount > 0
+        ? `${state.searchHitIndex + 1} / ${state.searchHitCount}`
+        : '0 / 0';
+  } else {
+    el.textContent = state.globalSearchLoading
+      ? '...'
+      : `${state.globalSearchResults.length}${state.globalSearchTruncated ? '+' : ''} hits`;
+  }
+}
+
+function applyInFileSearchHighlights(scrollToActive: boolean) {
+  const container = document.getElementById('diff-scroll');
+  if (!container) return;
+  clearInFileHighlights(container);
+
+  const rawQuery = state.searchQuery;
+  if (!state.searchOpen || !rawQuery) {
+    state.searchHitCount = 0;
+    state.searchHitIndex = 0;
+    updateSearchCountBadge();
+    return;
+  }
+
+  const needle = state.searchCaseSensitive ? rawQuery : rawQuery.toLowerCase();
+  const qLen = rawQuery.length;
+  const cells = container.querySelectorAll('.code-cell');
+  const hits: HTMLElement[] = [];
+
+  cells.forEach((cell) => {
+    const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+    const textNodes: Text[] = [];
+    let cur = walker.nextNode();
+    while (cur) {
+      const parentEl = cur.parentElement;
+      if (!parentEl?.classList.contains('diff-sign') && cur.nodeValue) {
+        textNodes.push(cur as Text);
+      }
+      cur = walker.nextNode();
+    }
+
+    for (const node of textNodes) {
+      const text = node.nodeValue || '';
+      const hay = state.searchCaseSensitive ? text : text.toLowerCase();
+      let idx = hay.indexOf(needle);
+      if (idx === -1) continue;
+
+      const frag = document.createDocumentFragment();
+      let last = 0;
+      while (idx !== -1) {
+        if (idx > last) {
+          frag.appendChild(document.createTextNode(text.slice(last, idx)));
+        }
+        const mark = document.createElement('mark');
+        mark.className = 'search-hit';
+        mark.textContent = text.slice(idx, idx + qLen);
+        frag.appendChild(mark);
+        hits.push(mark);
+        last = idx + qLen;
+        idx = hay.indexOf(needle, last);
+      }
+      if (last < text.length) {
+        frag.appendChild(document.createTextNode(text.slice(last)));
+      }
+      node.parentNode?.replaceChild(frag, node);
+    }
+  });
+
+  state.searchHitCount = hits.length;
+  if (hits.length > 0) {
+    if (state.searchHitIndex >= hits.length) state.searchHitIndex = 0;
+    if (state.searchHitIndex < 0) state.searchHitIndex = hits.length - 1;
+    const active = hits[state.searchHitIndex];
+    active.classList.add('active');
+    if (scrollToActive) {
+      active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  } else {
+    state.searchHitIndex = 0;
+  }
+  updateSearchCountBadge();
+}
+
+function stepInFileSearch(delta: number) {
+  const container = document.getElementById('diff-scroll');
+  if (!container) return;
+  const hits = Array.from(container.querySelectorAll('mark.search-hit')) as HTMLElement[];
+  if (hits.length === 0) return;
+  hits[state.searchHitIndex]?.classList.remove('active');
+  state.searchHitIndex = (state.searchHitIndex + delta + hits.length) % hits.length;
+  const active = hits[state.searchHitIndex];
+  active.classList.add('active');
+  active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  updateSearchCountBadge();
+}
+
+async function runGlobalSearch() {
+  const q = state.searchQuery.trim();
+  if (!q || !state.selectedRepo || !state.baseRef || !state.headRef) {
+    state.globalSearchResults = [];
+    state.globalSearchTruncated = false;
+    state.globalSearchError = '';
+    state.globalSearchRanQuery = '';
+    renderGlobalResultsOnly();
+    updateSearchCountBadge();
+    return;
+  }
+  state.globalSearchLoading = true;
+  state.globalSearchError = '';
+  renderGlobalResultsOnly();
+  updateSearchCountBadge();
+  try {
+    const res = await callTool<{ matches: SearchMatch[]; truncated: boolean }>('app_search_diff', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      query: q,
+      caseSensitive: state.searchCaseSensitive,
+      maxResults: 200,
+    });
+    state.globalSearchResults = res.matches || [];
+    state.globalSearchTruncated = Boolean(res.truncated);
+    state.globalSearchRanQuery = q;
+  } catch (e) {
+    state.globalSearchError = e instanceof Error ? e.message : String(e);
+    state.globalSearchResults = [];
+  } finally {
+    state.globalSearchLoading = false;
+    renderGlobalResultsOnly();
+    updateSearchCountBadge();
+  }
+}
+
+function highlightSnippetHtml(content: string, query: string, caseSensitive: boolean): string {
+  if (!query) return esc(content);
+  const hay = caseSensitive ? content : content.toLowerCase();
+  const needle = caseSensitive ? query : query.toLowerCase();
+  const idx = hay.indexOf(needle);
+  if (idx === -1) return esc(content);
+  return (
+    esc(content.slice(0, idx)) +
+    `<mark class="search-hit">${esc(content.slice(idx, idx + query.length))}</mark>` +
+    esc(content.slice(idx + query.length))
+  );
+}
+
+function renderGlobalResultsOnly() {
+  const box = document.getElementById('global-results-host');
+  if (!box) return;
+  if (!state.searchOpen || state.searchScope !== 'all') {
+    box.innerHTML = '';
+    return;
+  }
+  if (state.globalSearchLoading) {
+    box.innerHTML = `<div class="global-results"><div class="global-results-meta">${
+      state.isZh ? '正在搜索全部变更文件…' : 'Searching across all changed files…'
+    }</div></div>`;
+    return;
+  }
+  if (state.globalSearchError) {
+    box.innerHTML = `<div class="global-results"><div class="global-results-meta" style="color:var(--danger-text)">${esc(
+      state.globalSearchError
+    )}</div></div>`;
+    return;
+  }
+  if (!state.globalSearchRanQuery) {
+    box.innerHTML = '';
+    return;
+  }
+  if (state.globalSearchResults.length === 0) {
+    box.innerHTML = `<div class="global-results"><div class="global-results-meta">${
+      state.isZh
+        ? `在全部变更文件中未找到 "${esc(state.globalSearchRanQuery)}"`
+        : `No matches for "${esc(state.globalSearchRanQuery)}" across changed files`
+    }</div></div>`;
+    return;
+  }
+
+  const byFile = new Map<string, SearchMatch[]>();
+  for (const m of state.globalSearchResults) {
+    const arr = byFile.get(m.filePath) || [];
+    arr.push(m);
+    byFile.set(m.filePath, arr);
+  }
+
+  const parts: string[] = [
+    `<div class="global-results-meta">${state.globalSearchResults.length}${
+      state.globalSearchTruncated ? '+' : ''
+    } ${state.isZh ? '处命中，分布在' : 'matches across'} ${byFile.size} ${
+      state.isZh ? '个文件（点击跳转）' : 'file(s) — click to jump'
+    }</div>`,
+  ];
+
+  for (const [fp, hits] of byFile.entries()) {
+    parts.push(`<div class="global-file-group">${esc(fp)} (${hits.length})</div>`);
+    for (const h of hits) {
+      const side: 'new' | 'old' = h.lineType === 'del' ? 'old' : 'new';
+      const lineNum = side === 'old' ? h.oldLine : h.newLine;
+      const sign = h.lineType === 'add' ? '+' : h.lineType === 'del' ? '-' : ' ';
+      parts.push(`
+        <div class="global-hit-row" data-jump-file="${esc(fp)}" data-jump-side="${side}" data-jump-line="${
+          lineNum ?? ''
+        }">
+          <span class="global-hit-line">${lineNum ?? ''}</span>
+          <span class="global-hit-type t-${h.lineType}">${sign}</span>
+          <span class="global-hit-code">${highlightSnippetHtml(
+            h.content,
+            state.globalSearchRanQuery,
+            state.searchCaseSensitive
+          )}</span>
+        </div>
+      `);
+    }
+  }
+
+  box.innerHTML = `<div class="global-results">${parts.join('')}</div>`;
+  box.querySelectorAll('.global-hit-row').forEach((row) => {
+    row.addEventListener('click', async () => {
+      const fp = row.getAttribute('data-jump-file');
+      const side = (row.getAttribute('data-jump-side') as 'new' | 'old') || 'new';
+      const ln = parseInt(row.getAttribute('data-jump-line') || '', 10);
+      if (!fp) return;
+      if (!Number.isNaN(ln)) {
+        state.pendingJump = { filePath: fp, side, line: ln };
+      }
+      state.selectedFile = fp;
+      state.draft = null;
+      renderSidebar();
+      await loadFileDiff(fp);
+    });
+  });
+}
+
+function renderSearchBar() {
+  const host = document.getElementById('search-host');
+  if (!host) return;
+  if (!state.searchOpen) {
+    host.innerHTML = '';
+    const scrollEl = document.getElementById('diff-scroll');
+    if (scrollEl) clearInFileHighlights(scrollEl);
+    return;
+  }
+
+  const placeholder =
+    state.searchScope === 'file'
+      ? state.isZh
+        ? '在当前文件 Diff 中搜索… (Enter 下一个, Shift+Enter 上一个)'
+        : 'Find in this file diff… (Enter next, Shift+Enter prev)'
+      : state.isZh
+        ? '搜索全部变更文件 Diff… (回车执行搜索)'
+        : 'Search across all changed files… (press Enter)';
+
+  host.innerHTML = `
+    <div class="search-bar">
+      <div class="search-bar-row">
+        <div class="view-seg" title="Search scope">
+          <button id="btn-scope-file" class="${state.searchScope === 'file' ? 'active' : ''}">${
+            state.isZh ? '当前文件' : 'This File'
+          }</button>
+          <button id="btn-scope-all" class="${state.searchScope === 'all' ? 'active' : ''}">${
+            state.isZh ? '全部变更' : 'All Files'
+          }</button>
+        </div>
+        <div class="search-input-wrap">
+          <input type="text" id="search-input" value="${esc(state.searchQuery)}" placeholder="${esc(
+            placeholder
+          )}" />
+        </div>
+        <button class="btn btn-icon ${state.searchCaseSensitive ? 'btn-active' : ''}" id="btn-search-case" title="Match case">Aa</button>
+        ${
+          state.searchScope === 'file'
+            ? `<span class="search-count" id="search-count"></span>
+               <button class="btn btn-icon" id="btn-search-prev" title="Previous match (Shift+Enter)">↑</button>
+               <button class="btn btn-icon" id="btn-search-next" title="Next match (Enter)">↓</button>`
+            : `<button class="btn btn-primary" id="btn-search-run">${
+                state.isZh ? '搜索' : 'Search'
+              }</button>
+               <span class="search-count" id="search-count"></span>`
+        }
+        <button class="btn btn-icon" id="btn-search-close" title="Close search (Esc)">×</button>
+      </div>
+      <div id="global-results-host"></div>
+    </div>
+  `;
+
+  const input = host.querySelector('#search-input') as HTMLInputElement | null;
+  input?.addEventListener('input', () => {
+    state.searchQuery = input.value;
+    state.searchHitIndex = 0;
+    if (state.searchScope === 'file') {
+      applyInFileSearchHighlights(true);
+    }
+  });
+  input?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      state.searchOpen = false;
+      renderSearchBar();
+      renderHeader();
+    } else if (ev.key === 'Enter') {
+      ev.preventDefault();
+      if (state.searchScope === 'file') {
+        stepInFileSearch(ev.shiftKey ? -1 : 1);
+      } else {
+        runGlobalSearch();
+      }
+    }
+  });
+
+  host.querySelector('#btn-scope-file')?.addEventListener('click', () => {
+    state.searchScope = 'file';
+    renderSearchBar();
+    applyInFileSearchHighlights(true);
+    (document.getElementById('search-input') as HTMLInputElement | null)?.focus();
+  });
+
+  host.querySelector('#btn-scope-all')?.addEventListener('click', () => {
+    state.searchScope = 'all';
+    renderSearchBar();
+    if (state.searchQuery.trim() && state.globalSearchRanQuery !== state.searchQuery.trim()) {
+      runGlobalSearch();
+    }
+    (document.getElementById('search-input') as HTMLInputElement | null)?.focus();
+  });
+
+  host.querySelector('#btn-search-case')?.addEventListener('click', () => {
+    state.searchCaseSensitive = !state.searchCaseSensitive;
+    renderSearchBar();
+    if (state.searchScope === 'file') {
+      applyInFileSearchHighlights(true);
+    } else if (state.searchQuery.trim()) {
+      runGlobalSearch();
+    }
+    (document.getElementById('search-input') as HTMLInputElement | null)?.focus();
+  });
+
+  host.querySelector('#btn-search-prev')?.addEventListener('click', () => stepInFileSearch(-1));
+  host.querySelector('#btn-search-next')?.addEventListener('click', () => stepInFileSearch(1));
+  host.querySelector('#btn-search-run')?.addEventListener('click', () => runGlobalSearch());
+  host.querySelector('#btn-search-close')?.addEventListener('click', () => {
+    state.searchOpen = false;
+    renderSearchBar();
+    renderHeader();
+  });
+
+  renderGlobalResultsOnly();
+  updateSearchCountBadge();
+}
+
+function openSearch(scope?: 'file' | 'all') {
+  state.searchOpen = true;
+  if (scope) state.searchScope = scope;
+  renderSearchBar();
+  renderHeader();
+  const inp = document.getElementById('search-input') as HTMLInputElement | null;
+  if (inp) {
+    inp.focus();
+    inp.select();
+  }
+  if (state.searchScope === 'file' && state.searchQuery) {
+    applyInFileSearchHighlights(true);
+  }
+}
+
+function applyPendingJump() {
+  const target = state.pendingJump;
+  if (!target || target.filePath !== state.selectedFile) return;
+  const container = document.getElementById('diff-scroll');
+  if (!container) return;
+  const cell = container.querySelector(
+    `.num-cell[data-side="${target.side}"][data-line="${target.line}"]`
+  );
+  const row = cell?.closest('tr.diff-row') as HTMLElement | null;
+  if (row) {
+    state.pendingJump = null;
+    row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    row.classList.remove('jump-flash');
+    void row.offsetWidth;
+    row.classList.add('jump-flash');
+  }
 }
 
 function renderRefPopoverHtml(which: 'base' | 'head'): string {
@@ -981,6 +1414,7 @@ function renderHeader() {
         </button>
         ${renderCtxPopoverHtml()}
       </div>
+      <button class="btn btn-icon ${state.searchOpen ? 'btn-active' : ''}" id="btn-toggle-search" title="Search diff (⌘/Ctrl+F: file, ⌘/Ctrl+Shift+F: all files)">⌕</button>
     </div>
     <div class="toolbar-row">
       <div class="ref-picker-wrap">
@@ -1093,6 +1527,16 @@ function renderHeader() {
     state.fileDiffCache.clear();
     renderHeader();
     if (state.selectedFile) loadFileDiff(state.selectedFile);
+  });
+
+  el.querySelector('#btn-toggle-search')?.addEventListener('click', () => {
+    if (state.searchOpen) {
+      state.searchOpen = false;
+      renderSearchBar();
+      renderHeader();
+    } else {
+      openSearch('file');
+    }
   });
 
   const togglePicker = (which: 'base' | 'head' | 'mode' | 'ctx', ev: Event) => {
@@ -1837,6 +2281,27 @@ function renderDiffPane() {
   const diff = state.fileDiffCache.get(diffCacheKey(fileInfo.filePath));
   const viewedChecked = state.viewedFiles.has(fileInfo.filePath) ? 'checked' : '';
   const renameLabel = fileInfo.oldPath ? `${fileInfo.oldPath} → ` : '';
+  const isFileFullExpanded = state.expandedFullFiles.has(fileInfo.filePath);
+  const canToggleExpand =
+    state.contextLines < 99999 &&
+    fileInfo.status !== 'D' &&
+    !fileInfo.isBinary &&
+    !diff?.isBinary &&
+    !diff?.tooLarge;
+  const expandToggleTitle = isFileFullExpanded
+    ? state.isZh
+      ? '恢复当前文件的上下文折叠'
+      : 'Restore folded context for this file'
+    : state.isZh
+      ? '一键展开当前文件全部未折叠内容'
+      : 'Expand entire file without folding';
+  const expandToggleLabel = isFileFullExpanded
+    ? state.isZh
+      ? '⇕ 恢复折叠'
+      : '⇕ Fold'
+    : state.isZh
+      ? '⇕ 全部展开'
+      : '⇕ Expand All';
 
   let bodyHtml = '';
   if (state.loadingFile || !diff) {
@@ -1873,6 +2338,13 @@ function renderDiffPane() {
       <label class="viewed-toggle">
         <input type="checkbox" id="chk-viewed" ${viewedChecked} /> Viewed
       </label>
+      ${
+        canToggleExpand
+          ? `<button class="btn ${isFileFullExpanded ? 'btn-active' : ''}" id="btn-toggle-expand-file" title="${esc(
+              expandToggleTitle
+            )}">${expandToggleLabel}</button>`
+          : ''
+      }
       <button class="btn" id="btn-open-file" title="Open file in Antigravity side pane">↗ Open</button>
       <button class="btn btn-icon" id="btn-prev-file" ${prevFile ? '' : 'disabled'} title="Previous file">‹</button>
       <button class="btn btn-icon" id="btn-next-file" ${nextFile ? '' : 'disabled'} title="Next file">›</button>
@@ -1894,6 +2366,15 @@ function renderDiffPane() {
 
   el.querySelector('#chk-viewed')?.addEventListener('change', () => {
     toggleFileViewed(fileInfo.filePath);
+  });
+
+  el.querySelector('#btn-toggle-expand-file')?.addEventListener('click', () => {
+    if (state.expandedFullFiles.has(fileInfo.filePath)) {
+      state.expandedFullFiles.delete(fileInfo.filePath);
+    } else {
+      state.expandedFullFiles.add(fileInfo.filePath);
+    }
+    loadFileDiff(fileInfo.filePath);
   });
 
   el.querySelector('#btn-open-file')?.addEventListener('click', () => {
@@ -2024,6 +2505,12 @@ function renderDiffPane() {
       if (id) deleteCommentById(id);
     });
   });
+
+  // Apply search highlights & any pending cross-file jump target
+  if (state.searchOpen && state.searchQuery) {
+    applyInFileSearchHighlights(false);
+  }
+  applyPendingJump();
 }
 
 function renderReviewBar() {
@@ -2155,6 +2642,18 @@ function renderAll() {
 document.addEventListener('click', () => {
   if (state.openPicker) {
     state.openPicker = null;
+    renderHeader();
+  }
+});
+
+// Keyboard shortcuts for in-file & cross-file search
+document.addEventListener('keydown', (ev) => {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key.toLowerCase() === 'f') {
+    ev.preventDefault();
+    openSearch(ev.shiftKey ? 'all' : 'file');
+  } else if (ev.key === 'Escape' && state.searchOpen && !state.draft && !state.openPicker) {
+    state.searchOpen = false;
+    renderSearchBar();
     renderHeader();
   }
 });

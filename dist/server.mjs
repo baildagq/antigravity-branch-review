@@ -37328,6 +37328,100 @@ async function getFileDiff(repoPath, baseRef, headRef, diffMode, filePath, oldPa
     hunks
   };
 }
+async function searchDiff(repoPath, baseRef, headRef, diffMode, query, caseSensitive = false, maxResults = 200) {
+  const needle = caseSensitive ? query : query.toLowerCase();
+  if (!needle) return { matches: [], truncated: false };
+  const { rangeArgs, includeUntracked } = buildDiffArgs(baseRef, headRef, diffMode);
+  const { stdout } = await runGit(
+    repoPath,
+    ["diff", "-M", "-U3", ...rangeArgs],
+    40 * 1024 * 1024
+  );
+  const matches = [];
+  let truncated = false;
+  const lines = stdout.split("\n");
+  let curFile = "";
+  let inHunk = false;
+  let oldLine = 0;
+  let newLine = 0;
+  const hunkRe = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+  const pushIfMatch = (filePath, lineType, oLine, nLine, content) => {
+    const hay = caseSensitive ? content : content.toLowerCase();
+    if (!hay.includes(needle)) return;
+    if (matches.length >= maxResults) {
+      truncated = true;
+      return;
+    }
+    matches.push({
+      filePath,
+      lineType,
+      oldLine: oLine,
+      newLine: nLine,
+      content: content.length > 240 ? content.slice(0, 240) + "\u2026" : content
+    });
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith("diff --git ")) {
+      curFile = "";
+      inHunk = false;
+      continue;
+    }
+    if (!inHunk && line.startsWith("+++ b/")) {
+      curFile = line.slice("+++ b/".length);
+      continue;
+    }
+    if (!inHunk && line.startsWith("--- a/") && !curFile) {
+      curFile = line.slice("--- a/".length);
+      continue;
+    }
+    const hm = hunkRe.exec(line);
+    if (hm) {
+      oldLine = parseInt(hm[1], 10);
+      newLine = parseInt(hm[2], 10);
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk || !curFile) continue;
+    if (line.startsWith("\\ No newline")) continue;
+    if (line.startsWith("+")) {
+      pushIfMatch(curFile, "add", null, newLine++, line.slice(1));
+    } else if (line.startsWith("-")) {
+      pushIfMatch(curFile, "del", oldLine++, null, line.slice(1));
+    } else if (line.startsWith(" ")) {
+      pushIfMatch(curFile, "context", oldLine++, newLine++, line.slice(1));
+    }
+    if (truncated) break;
+  }
+  if (includeUntracked && !truncated) {
+    try {
+      const { stdout: untrackedOut } = await runGit(repoPath, [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "-z"
+      ]);
+      for (const fp of untrackedOut.split("\0").filter(Boolean)) {
+        if (truncated) break;
+        try {
+          const abs = path.join(repoPath, fp);
+          const st = await fs.stat(abs);
+          if (st.size > 1.5 * 1024 * 1024) continue;
+          const buf = await fs.readFile(abs);
+          if (buf.subarray(0, 8e3).includes(0)) continue;
+          const fileLines = buf.toString("utf8").split("\n");
+          for (let idx = 0; idx < fileLines.length; idx++) {
+            pushIfMatch(fp, "add", null, idx + 1, fileLines[idx]);
+            if (truncated) break;
+          }
+        } catch {
+        }
+      }
+    } catch {
+    }
+  }
+  return { matches, truncated };
+}
 function formatCommentsMarkdown(comments, repoPath, baseRef, headRef, diffMode) {
   const open2 = comments.filter((c) => c.status !== "sent");
   const list = open2.length > 0 ? open2 : comments;
@@ -37641,6 +37735,47 @@ server.registerTool(
         isError: true,
         content: [{ type: "text", text: msg }],
         structuredContent: { error: msg }
+      };
+    }
+  }
+);
+server.registerTool(
+  "app_search_diff",
+  {
+    title: "Search Across All Changed Files",
+    description: "Search text across all diff hunks in the current branch comparison.",
+    inputSchema: {
+      repoPath: external_exports.string(),
+      baseRef: external_exports.string(),
+      headRef: external_exports.string(),
+      diffMode: external_exports.enum(["three-dot", "two-dot", "working"]),
+      query: external_exports.string(),
+      caseSensitive: external_exports.boolean().optional(),
+      maxResults: external_exports.number().int().min(1).max(500).optional()
+    },
+    _meta: APP_ONLY_META
+  },
+  async ({ repoPath, baseRef, headRef, diffMode, query, caseSensitive, maxResults }) => {
+    try {
+      const res = await searchDiff(
+        repoPath,
+        baseRef,
+        headRef,
+        diffMode,
+        query,
+        caseSensitive ?? false,
+        maxResults ?? 200
+      );
+      return {
+        content: [{ type: "text", text: `Found ${res.matches.length} match(es).` }],
+        structuredContent: res
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        isError: true,
+        content: [{ type: "text", text: msg }],
+        structuredContent: { error: msg, matches: [], truncated: false }
       };
     }
   }

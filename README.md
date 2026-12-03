@@ -22,8 +22,9 @@ Antigravity's built-in Review pane focuses on uncommitted working-tree edits or 
 - **Rich Diff Viewer**:
   - **Unified** and **Split** (side-by-side) views
   - Intra-line word diff highlighting & lightweight syntax highlighting
-  - Configurable & persisted default **Context Lines** (`3`, `10`, `20`, `50`, `Full file`, or custom count)
+  - Configurable & persisted default **Context Lines** (`3`, `10`, `20`, `50`, `Full file`, or custom count) plus a per-file one-click **Expand All / Fold** toggle
   - Expandable hidden lines (`+20` / `Expand all`) that seamlessly merge adjacent hunks
+  - **In-File & Cross-File Diff Search**: Press `Cmd/Ctrl + F` to highlight and step through matches in the current file, or `Cmd/Ctrl + Shift + F` to search across all changed files and jump straight to any matching line
   - Ignore whitespace (`-w`) toggle & one-click **Open** to view the full file in Antigravity's side pane
 - **Native Conversation Sync**:
   - Click `+` or any line number to comment; **`Shift + Click`** another line number to select a multi-line range
