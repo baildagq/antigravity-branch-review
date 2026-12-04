@@ -4,6 +4,17 @@
 
 An interactive **MCP App** side-panel plugin for **Google Antigravity** that lets you review arbitrary Git branch, commit, or worktree diffs right next to your conversation — and send line-level or multi-line inline comments directly back to the agent.
 
+## Screenshots
+
+### Branch Diff, Directory Tree & Inline Comment Sync
+![Branch diff with directory tree, inline comment, and conversation sync bar](./docs/screenshots/branch-diff-comment.png)
+
+### Per-Commit History Browser & Uncommitted Scopes
+![Searchable per-commit history popover for the current branch](./docs/screenshots/commit-history.png)
+
+### Rich Markdown Preview Diff + KaTeX & Hover Actions
+![Rendered Markdown rich diff with added/modified highlights and hover comment actions](./docs/screenshots/markdown-preview-diff.png)
+
 ## Why Branch Review?
 
 Antigravity's built-in Review pane focuses on uncommitted working-tree edits or auto-detected default branches in the active project root. **Branch Review** fills the gap when you need to:

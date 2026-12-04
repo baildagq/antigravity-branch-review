@@ -4,6 +4,17 @@
 
 面向 **Google Antigravity** 的交互式 **MCP App** 侧边栏插件：直接在对话右侧对比任意 Git 分支、历史 Commit 或独立 Worktree 的变更，并支持行级/多行 Inline Comment 一键同步回当前对话。
 
+## 效果预览
+
+### 分支 Diff、目录树与行级 Comment 一键同步回对话
+![分支 Diff、目录树与行级评论同步](./docs/screenshots/branch-diff-comment.png)
+
+### 当前分支历史 Commit 逐个查看与未提交改动独立视角
+![可搜索的分支历史 Commit 列表](./docs/screenshots/commit-history.png)
+
+### Markdown 富文本预览 Diff + KaTeX 与段落悬浮操作
+![Markdown 富文本预览 Diff 与悬浮评论按钮](./docs/screenshots/markdown-preview-diff.png)
+
 ## 为什么需要 Branch Review？
 
 Antigravity 内置的 Review 面板主要面向当前 Project 主目录的未提交改动或自动推断的默认分支。当你需要以下能力时，**Branch Review** 可以直接补齐闭环：
