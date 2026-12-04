@@ -149,6 +149,7 @@ interface PreviewBlock {
     | 'list_item'
     | 'blockquote'
     | 'code'
+    | 'mermaid'
     | 'table'
     | 'hr'
     | 'math_block';
@@ -240,6 +241,7 @@ const state = {
   canMessage: false,
   canUpdateContext: false,
   initializedFromTool: false,
+  theme: 'light' as 'light' | 'dark',
   isZh: (typeof navigator !== 'undefined' && navigator.language.toLowerCase().startsWith('zh')) || false,
 };
 
@@ -1077,6 +1079,7 @@ function applyInFileSearchHighlights(scrollToActive: boolean) {
       if (
         !parentEl?.classList.contains('diff-sign') &&
         !parentEl?.closest('.katex') &&
+        !parentEl?.closest('.md-mermaid-box') &&
         cur.nodeValue
       ) {
         textNodes.push(cur as Text);
@@ -2754,6 +2757,73 @@ function buildSplitRows(diff: FileDiff): string {
   `;
 }
 
+// --- Mermaid SVG rendering with theme-aware cache ---
+interface MermaidApi {
+  initialize: (config: Record<string, unknown>) => void;
+  render: (id: string, text: string) => Promise<{ svg: string }>;
+}
+
+const mermaidSvgCache = new Map<string, string>();
+let mermaidInitializedTheme: string | null = null;
+let mermaidSeq = 0;
+
+function getMermaidApi(): MermaidApi | null {
+  const m = (window as unknown as { mermaid?: MermaidApi }).mermaid;
+  return m && typeof m.render === 'function' ? m : null;
+}
+
+async function renderMermaidDiagrams() {
+  const api = getMermaidApi();
+  if (!api) return;
+  const container = document.getElementById('diff-scroll');
+  if (!container) return;
+
+  const boxes = Array.from(
+    container.querySelectorAll('.md-mermaid-box[data-mermaid]')
+  ) as HTMLElement[];
+  if (boxes.length === 0) return;
+
+  const targetTheme = state.theme === 'dark' ? 'dark' : 'default';
+  if (mermaidInitializedTheme !== targetTheme) {
+    api.initialize({
+      startOnLoad: false,
+      securityLevel: 'strict',
+      theme: targetTheme,
+    });
+    mermaidInitializedTheme = targetTheme;
+  }
+
+  for (const box of boxes) {
+    const src = box.getAttribute('data-mermaid') || '';
+    if (!src.trim()) continue;
+    const cacheKey = `${targetTheme}::${src}`;
+    const cached = mermaidSvgCache.get(cacheKey);
+    if (cached) {
+      box.innerHTML = cached;
+      continue;
+    }
+
+    const renderId = `br-mermaid-${++mermaidSeq}`;
+    try {
+      const { svg } = await api.render(renderId, src);
+      mermaidSvgCache.set(cacheKey, svg);
+      if (box.isConnected) {
+        box.innerHTML = svg;
+      }
+    } catch (err) {
+      // Remove any temporary error element Mermaid may have attached to body
+      document.getElementById(`d${renderId}`)?.remove();
+      document.getElementById(renderId)?.remove();
+      if (box.isConnected && !box.querySelector('.md-mermaid-error')) {
+        const note = document.createElement('div');
+        note.className = 'md-mermaid-error';
+        note.textContent = `Mermaid render error: ${err instanceof Error ? err.message : String(err)}`;
+        box.appendChild(note);
+      }
+    }
+  }
+}
+
 function buildMarkdownPreviewHtml(preview: MarkdownPreviewResult): string {
   const { added, deleted, modified } = preview.counts;
   const totalChanges = added + deleted + modified;
@@ -3350,7 +3420,10 @@ function renderDiffPane() {
     });
   });
 
-  // Apply search highlights & any pending cross-file jump target
+  // Apply search highlights, Mermaid diagrams & any pending cross-file jump target
+  if (showingMdPreview && mdPreview) {
+    renderMermaidDiagrams();
+  }
   if (state.searchOpen && state.searchQuery) {
     applyInFileSearchHighlights(false);
   }
@@ -3518,7 +3591,16 @@ app.ontoolresult = (result) => {
 };
 
 app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    const nextTheme = ctx.theme === 'dark' ? 'dark' : 'light';
+    if (nextTheme !== state.theme) {
+      state.theme = nextTheme;
+      if (state.mdViewMode === 'preview' && isMarkdownFile(state.selectedFile)) {
+        renderDiffPane();
+      }
+    }
+  }
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx.locale) {
     state.isZh = ctx.locale.toLowerCase().startsWith('zh');
@@ -3529,7 +3611,10 @@ app.onhostcontextchanged = (ctx) => {
 async function init() {
   await app.connect();
   const ctx = app.getHostContext();
-  if (ctx?.theme) applyDocumentTheme(ctx.theme);
+  if (ctx?.theme) {
+    applyDocumentTheme(ctx.theme);
+    state.theme = ctx.theme === 'dark' ? 'dark' : 'light';
+  }
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
   if (ctx?.locale) state.isZh = ctx.locale.toLowerCase().startsWith('zh');
 

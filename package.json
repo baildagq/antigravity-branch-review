@@ -24,6 +24,7 @@
     "diff": "^9.0.0",
     "katex": "^0.19.1",
     "markdown-it": "^15.0.3",
+    "mermaid": "^12.4.1",
     "zod": "^4.2.0"
   },
   "devDependencies": {

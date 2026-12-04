@@ -25,6 +25,7 @@
     "worktree",
     "markdown",
     "katex",
+    "mermaid",
     "mcp-app"
   ]
 }

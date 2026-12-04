@@ -56656,8 +56656,24 @@ function parseMarkdownBlocks(source) {
       continue;
     }
     if (tok.nesting === 0) {
-      const rendered = mdRenderer.renderer.render([tok], mdRenderer.options, {});
       const map2 = tok.map || [0, 1];
+      const fenceLang = tok.type === "fence" ? (tok.info || "").trim().toLowerCase().split(/\s+/)[0] : "";
+      if (tok.type === "fence" && fenceLang === "mermaid") {
+        const src = tok.content || "";
+        const mermaidHtml = `<div class="md-mermaid-box" data-mermaid="${escapeHtml2(src)}"><pre class="md-mermaid-fallback"><code>${escapeHtml2(src)}</code></pre></div>`;
+        blocks.push({
+          kind: "mermaid",
+          tag: "mermaid",
+          rawMd: sliceLines(allLines, map2[0], map2[1]),
+          plainText: src,
+          html: mermaidHtml,
+          startLine: map2[0] + 1,
+          endLine: Math.max(map2[0] + 1, map2[1])
+        });
+        i++;
+        continue;
+      }
+      const rendered = mdRenderer.renderer.render([tok], mdRenderer.options, {});
       let kind = "paragraph";
       if (tok.type === "fence" || tok.type === "code_block") kind = "code";
       else if (tok.type === "hr") kind = "hr";
@@ -56953,6 +56969,9 @@ function diffTableHtml(oldTableHtml, newTableHtml) {
   return `<table class="md-table-diff"><tbody>${outRows.join("")}</tbody></table>`;
 }
 function buildModifiedBlockHtml(oldB, newB) {
+  if (newB.kind === "mermaid") {
+    return `<div class="md-mermaid-diff"><div class="md-mermaid-diff-pane md-mermaid-old"><div class="md-mermaid-diff-label">Before</div>${oldB.html}</div><div class="md-mermaid-diff-pane md-mermaid-new"><div class="md-mermaid-diff-label">After</div>${newB.html}</div></div>`;
+  }
   if (newB.kind === "code") {
     return diffCodeBlocks(oldB.rawMd, newB.rawMd);
   }

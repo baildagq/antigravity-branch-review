@@ -13,6 +13,7 @@ export interface PreviewBlock {
     | 'list_item'
     | 'blockquote'
     | 'code'
+    | 'mermaid'
     | 'table'
     | 'hr'
     | 'math_block';
@@ -318,8 +319,27 @@ function parseMarkdownBlocks(source: string): ParsedBlock[] {
 
     // Self-contained single tokens (fence, code_block, hr, math_block)
     if (tok.nesting === 0) {
-      const rendered = mdRenderer.renderer.render([tok], mdRenderer.options, {});
       const map = tok.map || [0, 1];
+      const fenceLang =
+        tok.type === 'fence' ? (tok.info || '').trim().toLowerCase().split(/\s+/)[0] : '';
+
+      if (tok.type === 'fence' && fenceLang === 'mermaid') {
+        const src = tok.content || '';
+        const mermaidHtml = `<div class="md-mermaid-box" data-mermaid="${escapeHtml(src)}"><pre class="md-mermaid-fallback"><code>${escapeHtml(src)}</code></pre></div>`;
+        blocks.push({
+          kind: 'mermaid',
+          tag: 'mermaid',
+          rawMd: sliceLines(allLines, map[0], map[1]),
+          plainText: src,
+          html: mermaidHtml,
+          startLine: map[0] + 1,
+          endLine: Math.max(map[0] + 1, map[1]),
+        });
+        i++;
+        continue;
+      }
+
+      const rendered = mdRenderer.renderer.render([tok], mdRenderer.options, {});
       let kind: PreviewBlock['kind'] = 'paragraph';
       if (tok.type === 'fence' || tok.type === 'code_block') kind = 'code';
       else if (tok.type === 'hr') kind = 'hr';
@@ -671,6 +691,9 @@ function diffTableHtml(oldTableHtml: string, newTableHtml: string): string {
 }
 
 function buildModifiedBlockHtml(oldB: ParsedBlock, newB: ParsedBlock): string {
+  if (newB.kind === 'mermaid') {
+    return `<div class="md-mermaid-diff"><div class="md-mermaid-diff-pane md-mermaid-old"><div class="md-mermaid-diff-label">Before</div>${oldB.html}</div><div class="md-mermaid-diff-pane md-mermaid-new"><div class="md-mermaid-diff-label">After</div>${newB.html}</div></div>`;
+  }
   if (newB.kind === 'code') {
     return diffCodeBlocks(oldB.rawMd, newB.rawMd);
   }

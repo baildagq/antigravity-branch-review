@@ -31,9 +31,10 @@ async function buildInlinedKatexCss() {
 }
 
 async function build() {
-  const [css, katexRes, jsResult] = await Promise.all([
+  const [css, katexRes, mermaidJs, jsResult] = await Promise.all([
     fs.readFile(path.join(root, 'src/ui/styles.css'), 'utf8'),
     buildInlinedKatexCss(),
+    fs.readFile(path.join(root, 'node_modules/mermaid/dist/mermaid.min.js'), 'utf8'),
     esbuild.build({
       entryPoints: [path.join(root, 'src/ui/app.ts')],
       bundle: true,
@@ -45,6 +46,7 @@ async function build() {
   ]);
 
   const js = jsResult.outputFiles[0].text;
+  const safeMermaid = mermaidJs.replace(/<\/script/gi, '<\\/script');
   const safeJs = js.replace(/<\/script/gi, '<\\/script');
 
   const html = `<!DOCTYPE html>
@@ -62,6 +64,9 @@ ${css}
 </head>
 <body>
 <div id="app"></div>
+<script>
+${safeMermaid}
+</script>
 <script type="module">
 ${safeJs}
 </script>
@@ -71,7 +76,7 @@ ${safeJs}
   await fs.mkdir(path.join(root, 'dist'), { recursive: true });
   await fs.writeFile(path.join(root, 'dist/app.html'), html, 'utf8');
   console.log(
-    `Built dist/app.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${katexRes.fontCount} KaTeX woff2 fonts inlined)`
+    `Built dist/app.html (${(Buffer.byteLength(html) / 1024).toFixed(1)} KiB, ${katexRes.fontCount} KaTeX woff2 fonts + Mermaid inlined)`
   );
 }
 
