@@ -83,6 +83,7 @@ interface PersistedState {
   viewedFiles: Record<string, string[]>;
   contextLines?: number;
   sidebarWidth?: number;
+  autoSync?: boolean;
 }
 
 interface ReviewComment {
@@ -166,6 +167,7 @@ async function loadState(): Promise<PersistedState> {
     viewedFiles: s.viewedFiles && typeof s.viewedFiles === 'object' ? s.viewedFiles : {},
     contextLines: typeof s.contextLines === 'number' ? s.contextLines : 10,
     sidebarWidth: typeof s.sidebarWidth === 'number' ? s.sidebarWidth : 245,
+    autoSync: typeof s.autoSync === 'boolean' ? s.autoSync : true,
   };
 }
 
@@ -654,6 +656,62 @@ async function buildDiffArgs(
     return { rangeArgs: [`${baseRef}..${headRef}`], includeUntracked: false };
   }
   return { rangeArgs: [`${baseRef}...${headRef}`], includeUntracked: false };
+}
+
+async function computeSyncFingerprint(
+  repoPath: string,
+  baseRef: string,
+  headRef: string,
+  diffMode: DiffMode,
+  commitSha?: string
+): Promise<string> {
+  const safeRev = async (ref: string) => {
+    if (!ref || ref === WORKING_REF) return '';
+    try {
+      const { stdout } = await runGit(repoPath, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
+      return stdout.trim();
+    } catch {
+      return '';
+    }
+  };
+
+  const [headSha, baseSha, targetHeadSha, statusRes] = await Promise.all([
+    safeRev('HEAD'),
+    safeRev(baseRef),
+    safeRev(headRef),
+    runGit(repoPath, ['status', '--porcelain', '-z']).catch(() => ({ stdout: '' })),
+  ]);
+
+  const hash = crypto.createHash('sha1');
+  hash.update(`mode:${diffMode}|commit:${commitSha || ''}|HEAD:${headSha}|base:${baseSha}|head:${targetHeadSha}\n`);
+  hash.update(statusRes.stdout);
+
+  // Include mtime & size of dirty/untracked files so edits to already-modified files trigger sync immediately
+  if (statusRes.stdout) {
+    const tokens = statusRes.stdout.split('\0');
+    const dirtyPaths: string[] = [];
+    for (let i = 0; i < tokens.length && dirtyPaths.length < 80; i++) {
+      const entry = tokens[i];
+      if (!entry || entry.length < 4) continue;
+      const x = entry[0];
+      const fp = entry.slice(3);
+      if (x === 'R' || x === 'C') i++;
+      if (fp) dirtyPaths.push(fp);
+    }
+    const stats = await Promise.all(
+      dirtyPaths.map(async (fp) => {
+        try {
+          const st = await fs.stat(path.join(repoPath, fp));
+          return `${fp}:${st.size}:${Math.floor(st.mtimeMs)}`;
+        } catch {
+          return `${fp}:missing`;
+        }
+      })
+    );
+    hash.update('\n' + stats.join('|'));
+  }
+
+  return hash.digest('hex');
 }
 
 async function getWorkingCounts(repoPath: string): Promise<WorkingCounts> {
@@ -1479,6 +1537,7 @@ server.registerTool(
         prefs: {
           contextLines: savedState.contextLines ?? 10,
           sidebarWidth: savedState.sidebarWidth ?? 245,
+          autoSync: savedState.autoSync ?? true,
         },
         error,
       },
@@ -1958,23 +2017,66 @@ server.registerTool(
 );
 
 server.registerTool(
-  'app_save_prefs',
+  'app_check_sync',
   {
-    title: 'Save UI Preferences',
-    description: 'Persist Branch Review UI preferences such as default context lines and sidebar width.',
+    title: 'Check Repository Sync Fingerprint',
+    description: 'Compute a lightweight fingerprint of refs and dirty file stats to detect changes for auto-sync.',
     inputSchema: {
-      contextLines: z.number().int().min(0).max(99999).optional(),
-      sidebarWidth: z.number().int().min(160).max(800).optional(),
+      repoPath: z.string(),
+      baseRef: z.string(),
+      headRef: z.string(),
+      diffMode: DiffModeSchema,
+      commitSha: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ contextLines, sidebarWidth }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha }) => {
+    try {
+      const fingerprint = await computeSyncFingerprint(
+        repoPath,
+        baseRef,
+        headRef,
+        diffMode,
+        commitSha
+      );
+      return {
+        content: [{ type: 'text', text: fingerprint }],
+        structuredContent: { fingerprint },
+      };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { error: msg },
+      };
+    }
+  }
+);
+
+server.registerTool(
+  'app_save_prefs',
+  {
+    title: 'Save UI Preferences',
+    description:
+      'Persist Branch Review UI preferences such as default context lines, sidebar width, and auto-sync.',
+    inputSchema: {
+      contextLines: z.number().int().min(0).max(99999).optional(),
+      sidebarWidth: z.number().int().min(160).max(800).optional(),
+      autoSync: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ contextLines, sidebarWidth, autoSync }) => {
     const state = await loadState();
     if (typeof contextLines === 'number') {
       state.contextLines = contextLines;
     }
     if (typeof sidebarWidth === 'number') {
       state.sidebarWidth = sidebarWidth;
+    }
+    if (typeof autoSync === 'boolean') {
+      state.autoSync = autoSync;
     }
     await saveState(state);
     return {
@@ -1983,6 +2085,7 @@ server.registerTool(
         prefs: {
           contextLines: state.contextLines ?? 10,
           sidebarWidth: state.sidebarWidth ?? 245,
+          autoSync: state.autoSync ?? true,
         },
       },
     };

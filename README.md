@@ -39,7 +39,7 @@ Antigravity's built-in Review pane focuses on uncommitted working-tree edits or 
   - Expandable hidden lines (`+20` / `Expand all`) that seamlessly merge adjacent hunks
   - **In-File & Cross-File Diff Search**: Press `Cmd/Ctrl + F` to highlight and step through matches in the current file, or `Cmd/Ctrl + Shift + F` to search across all changed files and jump straight to any matching line
   - **Rich Markdown Preview Diff + KaTeX & Mermaid**: On `.md` / `.mdx` files, toggle between `<> Source` and `📄 Preview` to view rendered Markdown with KaTeX math formulas, Mermaid diagrams (with Before/After diagram diff), block-level added/deleted/modified indicators, CJK-aware word-level inline highlights, filter chips, Before/Diff paragraph toggling, and inline commenting mapped back to exact source line numbers
-  - Ignore whitespace (`-w`) toggle & one-click **Open** to view the full file in Antigravity's side pane
+  - Ignore whitespace (`-w`) toggle, **Auto-Sync** (lightweight fingerprint polling + window-focus refresh without losing scroll position or draft comments), & one-click **Open** to view the full file in Antigravity's side pane
 - **Native Conversation Sync**:
   - Click `+` or any line number to comment; **`Shift + Click`** another line number to select a multi-line range
   - **Attach to Chat** (`updateModelContext`): Attaches open comments as a context pill above your chat composer

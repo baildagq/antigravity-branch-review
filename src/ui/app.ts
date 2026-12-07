@@ -214,6 +214,9 @@ const state = {
   expandedFullFiles: new Set<string>(),
   ignoreWhitespace: false,
   contextLines: 10,
+  autoSync: true,
+  lastSyncFingerprint: '',
+  syncInFlight: false,
   searchOpen: false,
   searchScope: 'file' as 'file' | 'all',
   searchQuery: '',
@@ -479,13 +482,19 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
   if (Array.isArray(payload.comments)) {
     state.comments = payload.comments as ReviewComment[];
   }
-  const prefs = payload.prefs as { contextLines?: number; sidebarWidth?: number } | undefined;
+  const prefs = payload.prefs as
+    | { contextLines?: number; sidebarWidth?: number; autoSync?: boolean }
+    | undefined;
   if (typeof prefs?.contextLines === 'number') {
     state.contextLines = prefs.contextLines;
   }
   if (typeof prefs?.sidebarWidth === 'number') {
     state.sidebarWidth = prefs.sidebarWidth;
   }
+  if (typeof prefs?.autoSync === 'boolean') {
+    state.autoSync = prefs.autoSync;
+  }
+  state.lastSyncFingerprint = '';
   state.error = typeof payload.error === 'string' ? payload.error : '';
   state.fileDiffCache.clear();
   state.mdPreviewCache.clear();
@@ -502,6 +511,7 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
     state.selectedFile = '';
     renderAll();
   }
+  captureCurrentFingerprint();
 }
 
 async function selectRepo(repoPath: string) {
@@ -556,6 +566,7 @@ async function refreshDiff() {
     state.comments = res.comments || [];
     state.viewedFiles = new Set(res.summary.viewedFiles || []);
     state.loadingSummary = false;
+    state.lastSyncFingerprint = '';
     if (res.summary.files.length > 0) {
       const keep = res.summary.files.some((f) => f.filePath === state.selectedFile);
       state.selectedFile = keep ? state.selectedFile : res.summary.files[0].filePath;
@@ -565,10 +576,145 @@ async function refreshDiff() {
       state.selectedFile = '';
       renderAll();
     }
+    captureCurrentFingerprint();
   } catch (e) {
     state.loadingSummary = false;
     state.error = e instanceof Error ? e.message : String(e);
     renderAll();
+  }
+}
+
+async function captureCurrentFingerprint() {
+  if (!state.selectedRepo || !state.baseRef || !state.headRef) return;
+  try {
+    const res = await callTool<{ fingerprint?: string }>('app_check_sync', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+    });
+    if (res.fingerprint) state.lastSyncFingerprint = res.fingerprint;
+  } catch {
+    // ignore
+  }
+}
+
+async function silentRefreshDiff(newFingerprint: string) {
+  if (!state.selectedRepo || !state.baseRef || !state.headRef) return;
+  try {
+    const res = await callTool<{ summary: DiffSummary; comments: ReviewComment[] }>(
+      'app_get_diff_summary',
+      {
+        repoPath: state.selectedRepo,
+        baseRef: state.baseRef,
+        headRef: state.headRef,
+        diffMode: state.diffMode,
+        commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+      }
+    );
+
+    // Abort applying if user started typing a comment or opened a picker while we fetched
+    if (state.draft !== null || state.openPicker !== null) return;
+
+    state.lastSyncFingerprint = newFingerprint;
+    state.summary = res.summary;
+    state.commitSha = res.summary.commitSha || '';
+    state.comments = res.comments || [];
+    state.viewedFiles = new Set(res.summary.viewedFiles || []);
+    state.fileDiffCache.clear();
+    state.mdPreviewCache.clear();
+
+    const prevFile = state.selectedFile;
+    if (res.summary.files.length > 0) {
+      const keep = res.summary.files.some((f) => f.filePath === prevFile);
+      state.selectedFile = keep ? prevFile : res.summary.files[0].filePath;
+      const fp = state.selectedFile;
+      const fileInfo = res.summary.files.find((f) => f.filePath === fp);
+
+      // Prefetch active file silently before re-rendering so there is zero blank flash
+      if (isMarkdownFile(fp) && state.mdViewMode === 'preview') {
+        const preview = await callTool<MarkdownPreviewResult>('app_get_markdown_preview', {
+          repoPath: state.selectedRepo,
+          baseRef: state.baseRef,
+          headRef: state.headRef,
+          diffMode: state.diffMode,
+          commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+          filePath: fp,
+          oldPath: fileInfo?.oldPath,
+          status: fileInfo?.status,
+        });
+        state.mdPreviewCache.set(mdPreviewCacheKey(fp), preview);
+      } else {
+        const diff = await callTool<FileDiff>('app_get_file_diff', {
+          repoPath: state.selectedRepo,
+          baseRef: state.baseRef,
+          headRef: state.headRef,
+          diffMode: state.diffMode,
+          commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+          filePath: fp,
+          oldPath: fileInfo?.oldPath,
+          status: fileInfo?.status,
+          contextLines: effectiveContextForFile(fp),
+          ignoreWhitespace: state.ignoreWhitespace,
+        });
+        state.fileDiffCache.set(diffCacheKey(fp), diff);
+      }
+    } else {
+      state.selectedFile = '';
+    }
+
+    if (state.draft !== null || state.openPicker !== null) return;
+    renderHeader();
+    renderSidebar();
+    renderDiffPane();
+    renderReviewBar();
+    showToast(state.isZh ? '已自动同步最新修改' : 'Synced latest changes');
+  } catch {
+    // Ignore transient git lock errors while an agent is mid-write; next tick will retry
+  }
+}
+
+async function pollForRepoChanges() {
+  if (
+    !state.autoSync ||
+    state.syncInFlight ||
+    document.hidden ||
+    !state.selectedRepo ||
+    !state.baseRef ||
+    !state.headRef ||
+    state.loadingSummary ||
+    state.loadingFile ||
+    state.loadingMdPreview ||
+    state.draft !== null ||
+    state.openPicker !== null ||
+    state.customPathOpen
+  ) {
+    return;
+  }
+
+  state.syncInFlight = true;
+  try {
+    const res = await callTool<{ fingerprint?: string }>('app_check_sync', {
+      repoPath: state.selectedRepo,
+      baseRef: state.baseRef,
+      headRef: state.headRef,
+      diffMode: state.diffMode,
+      commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+    });
+    const fp = res.fingerprint || '';
+    if (!fp) return;
+    if (!state.lastSyncFingerprint) {
+      state.lastSyncFingerprint = fp;
+      return;
+    }
+    if (fp !== state.lastSyncFingerprint) {
+      await silentRefreshDiff(fp);
+    }
+  } catch {
+    // Ignore transient errors
+  } finally {
+    state.syncInFlight = false;
   }
 }
 
@@ -1813,7 +1959,12 @@ function renderHeader() {
         ${repoOptions || '<option value="">No Git repo detected</option>'}
       </select>
       <button class="btn btn-icon" id="btn-custom-path" title="Add repository / worktree path">+</button>
-      <button class="btn btn-icon" id="btn-refresh" title="Refresh diff">↻</button>
+      <button class="btn btn-icon" id="btn-refresh" title="Refresh diff now">↻</button>
+      <button class="btn ${state.autoSync ? 'btn-active' : ''}" id="btn-auto-sync" title="${
+        state.isZh
+          ? '自动同步最新文件与 Git 变更（每 2.5 秒及切回窗口时检测）'
+          : 'Auto-sync latest file & Git changes (checks every 2.5s and on window focus)'
+      }"><span class="auto-dot"></span>Auto</button>
       <div class="spacer"></div>
       <button class="btn ${state.viewMode === 'unified' ? 'btn-active' : ''}" id="btn-unified">Unified</button>
       <button class="btn ${state.viewMode === 'split' ? 'btn-active' : ''}" id="btn-split">Split</button>
@@ -1931,6 +2082,18 @@ function renderHeader() {
   });
 
   el.querySelector('#btn-refresh')?.addEventListener('click', () => refreshDiff());
+
+  el.querySelector('#btn-auto-sync')?.addEventListener('click', () => {
+    state.autoSync = !state.autoSync;
+    renderHeader();
+    callTool('app_save_prefs', { autoSync: state.autoSync }).catch(() => {});
+    if (state.autoSync) {
+      pollForRepoChanges();
+      showToast(state.isZh ? '已开启自动同步' : 'Auto-sync enabled');
+    } else {
+      showToast(state.isZh ? '已暂停自动同步' : 'Auto-sync paused');
+    }
+  });
 
   el.querySelector('#btn-unified')?.addEventListener('click', () => {
     state.viewMode = 'unified';
@@ -3623,6 +3786,17 @@ async function init() {
   state.canUpdateContext = Boolean(caps?.updateModelContext);
 
   renderAll();
+
+  // Start lightweight auto-sync polling + immediate check on focus/visibility return
+  window.setInterval(() => {
+    pollForRepoChanges();
+  }, 2500);
+  window.addEventListener('focus', () => {
+    pollForRepoChanges();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollForRepoChanges();
+  });
 
   // Fallback if launched without initial tool result after a short beat
   window.setTimeout(async () => {

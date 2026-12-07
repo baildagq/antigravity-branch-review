@@ -606,6 +606,18 @@ select:focus, input[type="text"]:focus, textarea:focus {
   border-color: var(--accent-text);
 }
 
+.auto-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--text-tertiary);
+  display: inline-block;
+}
+
+.btn-active .auto-dot {
+  background: var(--success-text);
+}
+
 .btn-primary {
   background: var(--accent-solid);
   color: #ffffff;
