@@ -1214,11 +1214,12 @@ function applyInFileSearchHighlights(scrollToActive: boolean) {
   const needle = state.searchCaseSensitive ? rawQuery : rawQuery.toLowerCase();
   const qLen = rawQuery.length;
   const cells = container.querySelectorAll('.code-cell, .md-block-content');
-  const hits: HTMLElement[] = [];
+  const hitGroups: HTMLElement[][] = [];
 
   cells.forEach((cell) => {
     const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
-    const textNodes: Text[] = [];
+    const segments: { node: Text; start: number; end: number; text: string }[] = [];
+    let fullText = '';
     let cur = walker.nextNode();
     while (cur) {
       const parentEl = cur.parentElement;
@@ -1228,46 +1229,72 @@ function applyInFileSearchHighlights(scrollToActive: boolean) {
         !parentEl?.closest('.md-mermaid-box') &&
         cur.nodeValue
       ) {
-        textNodes.push(cur as Text);
+        const text = cur.nodeValue;
+        const start = fullText.length;
+        fullText += text;
+        segments.push({ node: cur as Text, start, end: fullText.length, text });
       }
       cur = walker.nextNode();
     }
 
-    for (const node of textNodes) {
-      const text = node.nodeValue || '';
-      const hay = state.searchCaseSensitive ? text : text.toLowerCase();
-      let idx = hay.indexOf(needle);
-      if (idx === -1) continue;
+    if (segments.length === 0) return;
+
+    // Find all match ranges across the concatenated cell text (handles spans like .word-add / .tok-kw)
+    const hay = state.searchCaseSensitive ? fullText : fullText.toLowerCase();
+    const ranges: { start: number; end: number; groupIdx: number }[] = [];
+    let idx = hay.indexOf(needle);
+    while (idx !== -1) {
+      const groupIdx = hitGroups.length;
+      hitGroups.push([]);
+      ranges.push({ start: idx, end: idx + qLen, groupIdx });
+      idx = hay.indexOf(needle, idx + qLen);
+    }
+
+    if (ranges.length === 0) return;
+
+    // Map each match range back onto the overlapping Text nodes
+    let rIdx = 0;
+    for (const seg of segments) {
+      while (rIdx < ranges.length && ranges[rIdx].end <= seg.start) rIdx++;
+      if (rIdx >= ranges.length || ranges[rIdx].start >= seg.end) continue;
 
       const frag = document.createDocumentFragment();
-      let last = 0;
-      while (idx !== -1) {
-        if (idx > last) {
-          frag.appendChild(document.createTextNode(text.slice(last, idx)));
+      let cursor = seg.start;
+      let k = rIdx;
+      while (k < ranges.length && ranges[k].start < seg.end) {
+        const r = ranges[k];
+        const mStart = Math.max(seg.start, r.start);
+        const mEnd = Math.min(seg.end, r.end);
+        if (mStart > cursor) {
+          frag.appendChild(document.createTextNode(seg.text.slice(cursor - seg.start, mStart - seg.start)));
         }
-        const mark = document.createElement('mark');
-        mark.className = 'search-hit';
-        mark.textContent = text.slice(idx, idx + qLen);
-        frag.appendChild(mark);
-        hits.push(mark);
-        last = idx + qLen;
-        idx = hay.indexOf(needle, last);
+        if (mEnd > mStart) {
+          const mark = document.createElement('mark');
+          mark.className = 'search-hit';
+          mark.setAttribute('data-hit-idx', String(r.groupIdx));
+          mark.textContent = seg.text.slice(mStart - seg.start, mEnd - seg.start);
+          frag.appendChild(mark);
+          hitGroups[r.groupIdx].push(mark);
+        }
+        cursor = mEnd;
+        if (r.end <= seg.end) k++;
+        else break;
       }
-      if (last < text.length) {
-        frag.appendChild(document.createTextNode(text.slice(last)));
+      if (cursor < seg.end) {
+        frag.appendChild(document.createTextNode(seg.text.slice(cursor - seg.start)));
       }
-      node.parentNode?.replaceChild(frag, node);
+      seg.node.parentNode?.replaceChild(frag, seg.node);
     }
   });
 
-  state.searchHitCount = hits.length;
-  if (hits.length > 0) {
-    if (state.searchHitIndex >= hits.length) state.searchHitIndex = 0;
-    if (state.searchHitIndex < 0) state.searchHitIndex = hits.length - 1;
-    const active = hits[state.searchHitIndex];
-    active.classList.add('active');
-    if (scrollToActive) {
-      active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  state.searchHitCount = hitGroups.length;
+  if (hitGroups.length > 0) {
+    if (state.searchHitIndex >= hitGroups.length) state.searchHitIndex = 0;
+    if (state.searchHitIndex < 0) state.searchHitIndex = hitGroups.length - 1;
+    const activeGroup = hitGroups[state.searchHitIndex];
+    for (const m of activeGroup) m.classList.add('active');
+    if (scrollToActive && activeGroup[0]) {
+      activeGroup[0].scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   } else {
     state.searchHitIndex = 0;
@@ -1277,14 +1304,16 @@ function applyInFileSearchHighlights(scrollToActive: boolean) {
 
 function stepInFileSearch(delta: number) {
   const container = document.getElementById('diff-scroll');
-  if (!container) return;
-  const hits = Array.from(container.querySelectorAll('mark.search-hit')) as HTMLElement[];
-  if (hits.length === 0) return;
-  hits[state.searchHitIndex]?.classList.remove('active');
-  state.searchHitIndex = (state.searchHitIndex + delta + hits.length) % hits.length;
-  const active = hits[state.searchHitIndex];
-  active.classList.add('active');
-  active.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  if (!container || state.searchHitCount === 0) return;
+  container
+    .querySelectorAll(`mark.search-hit[data-hit-idx="${state.searchHitIndex}"]`)
+    .forEach((m) => m.classList.remove('active'));
+  state.searchHitIndex = (state.searchHitIndex + delta + state.searchHitCount) % state.searchHitCount;
+  const activeMarks = Array.from(
+    container.querySelectorAll(`mark.search-hit[data-hit-idx="${state.searchHitIndex}"]`)
+  ) as HTMLElement[];
+  for (const m of activeMarks) m.classList.add('active');
+  activeMarks[0]?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   updateSearchCountBadge();
 }
 
