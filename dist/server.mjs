@@ -57148,6 +57148,7 @@ async function loadState() {
   return {
     lastRepoPath: s.lastRepoPath,
     lastRepoByProject: s.lastRepoByProject && typeof s.lastRepoByProject === "object" ? s.lastRepoByProject : {},
+    lastWorktreeByGroup: s.lastWorktreeByGroup && typeof s.lastWorktreeByGroup === "object" ? s.lastWorktreeByGroup : {},
     customRepos: Array.isArray(s.customRepos) ? s.customRepos : [],
     projectCustomRepos: s.projectCustomRepos && typeof s.projectCustomRepos === "object" ? s.projectCustomRepos : {},
     selections: s.selections && typeof s.selections === "object" ? s.selections : {},
@@ -57320,13 +57321,30 @@ async function getRepoInfo(repoPath, isProjectRepo) {
     const baseName = path2.basename(repoPath);
     const parentName = path2.basename(path2.dirname(repoPath));
     const parentLabel = parentName && parentName !== os.userInfo().username && parentName !== "/" ? `${parentName}/${baseName}` : baseName;
-    const commonParentName = path2.basename(commonGitDir) === ".git" ? path2.basename(path2.dirname(commonGitDir)) : path2.basename(commonGitDir).replace(/\.git$/i, "");
+    let canonicalCommonGitDir = commonGitDir;
+    try {
+      canonicalCommonGitDir = await fs.realpath(commonGitDir);
+    } catch {
+      canonicalCommonGitDir = path2.resolve(commonGitDir);
+    }
+    let canonicalGitDir = gitDir;
+    try {
+      canonicalGitDir = await fs.realpath(gitDir);
+    } catch {
+      canonicalGitDir = path2.resolve(gitDir);
+    }
+    const commonParentName = path2.basename(canonicalCommonGitDir) === ".git" ? path2.basename(path2.dirname(canonicalCommonGitDir)) : path2.basename(canonicalCommonGitDir).replace(/\.git$/i, "");
     const repoGroup = commonParentName || baseName;
+    const isMainWorktree = canonicalGitDir === canonicalCommonGitDir;
+    const worktreeLabel = isMainWorktree ? baseName : baseName === repoGroup && parentName && parentName !== "/" ? parentName : baseName;
     return {
       path: repoPath,
       name: baseName,
       parentLabel,
+      repoGroupId: canonicalCommonGitDir,
       repoGroup,
+      worktreeLabel,
+      isMainWorktree,
       branch,
       dirtyCount: 0,
       mtimeMs,
@@ -57336,17 +57354,78 @@ async function getRepoInfo(repoPath, isProjectRepo) {
     return null;
   }
 }
-async function discoverRepos(extraPath) {
+async function resolveRepoGroupId(repoPath) {
+  const info = await getRepoInfo(repoPath);
+  return info ? info.repoGroupId : null;
+}
+async function discoverRepos(opts = {}) {
   const home = os.homedir();
   const state = await loadState();
+  let stateDirty = false;
   const projectRoots = await getProjectRootPaths();
   const projectKey = makeProjectKey(projectRoots);
-  const projectSeedPaths = new Set(projectRoots);
-  const seedPaths = new Set(projectRoots);
-  if (projectKey) {
-    const projCustom = state.projectCustomRepos?.[projectKey] || [];
-    for (const p of projCustom) {
-      if (fsSync.existsSync(p)) seedPaths.add(p);
+  const resolvedScoped = [];
+  const seenScoped = /* @__PURE__ */ new Set();
+  for (const raw of opts.scopedRepoPaths || []) {
+    if (!raw) continue;
+    const resolved = raw.startsWith("~") ? path2.join(home, raw.slice(1)) : path2.resolve(raw);
+    const top = await isGitRepo(resolved);
+    if (top && !seenScoped.has(top)) {
+      seenScoped.add(top);
+      resolvedScoped.push(top);
+    }
+  }
+  let addedTop = null;
+  if (opts.extraPath) {
+    const resolved = opts.extraPath.startsWith("~") ? path2.join(home, opts.extraPath.slice(1)) : path2.resolve(opts.extraPath);
+    addedTop = await isGitRepo(resolved);
+    if (addedTop && !seenScoped.has(addedTop) && resolvedScoped.length > 0) {
+      seenScoped.add(addedTop);
+      resolvedScoped.push(addedTop);
+    }
+  }
+  const pathsToRemember = addedTop ? [addedTop, ...resolvedScoped] : resolvedScoped;
+  if (pathsToRemember.length > 0) {
+    const existingGroupIds = /* @__PURE__ */ new Set();
+    for (const p of state.customRepos) {
+      const gid = await resolveRepoGroupId(p);
+      if (gid) existingGroupIds.add(gid);
+    }
+    for (const top of pathsToRemember) {
+      const gid = await resolveRepoGroupId(top);
+      if (projectKey) {
+        if (!state.projectCustomRepos) state.projectCustomRepos = {};
+        const list2 = state.projectCustomRepos[projectKey] || [];
+        if (!list2.includes(top)) {
+          state.projectCustomRepos[projectKey] = [top, ...list2].slice(0, 30);
+          stateDirty = true;
+        }
+      }
+      if (!gid || !existingGroupIds.has(gid)) {
+        if (!state.customRepos.includes(top)) {
+          state.customRepos.unshift(top);
+          state.customRepos = state.customRepos.slice(0, 30);
+          if (gid) existingGroupIds.add(gid);
+          stateDirty = true;
+        }
+      }
+    }
+  }
+  if (stateDirty) {
+    await saveState(state);
+  }
+  const isScoped = !opts.includeAllSaved && (projectRoots.length > 0 || resolvedScoped.length > 0);
+  const projectSeedPaths = /* @__PURE__ */ new Set([...projectRoots, ...resolvedScoped]);
+  const seedPaths = /* @__PURE__ */ new Set([...projectRoots, ...resolvedScoped]);
+  if (addedTop) {
+    seedPaths.add(addedTop);
+  }
+  if (isScoped) {
+    if (projectKey) {
+      const projCustom = state.projectCustomRepos?.[projectKey] || [];
+      for (const p of projCustom) {
+        if (fsSync.existsSync(p)) seedPaths.add(p);
+      }
     }
   } else {
     for (const p of state.customRepos) {
@@ -57354,25 +57433,6 @@ async function discoverRepos(extraPath) {
     }
     if (state.lastRepoPath && fsSync.existsSync(state.lastRepoPath)) {
       seedPaths.add(state.lastRepoPath);
-    }
-  }
-  if (extraPath) {
-    const resolved = extraPath.startsWith("~") ? path2.join(home, extraPath.slice(1)) : path2.resolve(extraPath);
-    const top = await isGitRepo(resolved);
-    if (top) {
-      seedPaths.add(top);
-      if (projectKey) {
-        if (!state.projectCustomRepos) state.projectCustomRepos = {};
-        const list2 = state.projectCustomRepos[projectKey] || [];
-        if (!list2.includes(top)) {
-          state.projectCustomRepos[projectKey] = [top, ...list2].slice(0, 30);
-          await saveState(state);
-        }
-      } else if (!state.customRepos.includes(top)) {
-        state.customRepos.unshift(top);
-        state.customRepos = state.customRepos.slice(0, 30);
-        await saveState(state);
-      }
     }
   }
   const projectExpandedPaths = /* @__PURE__ */ new Set();
@@ -57394,10 +57454,10 @@ async function discoverRepos(extraPath) {
   }
   const infos = (await Promise.all(
     Array.from(allPaths).map(
-      (p) => getRepoInfo(p, projectKey ? projectExpandedPaths.has(p) : void 0)
+      (p) => getRepoInfo(p, isScoped ? projectExpandedPaths.has(p) : void 0)
     )
   )).filter((x) => x !== null);
-  const preferredRepo = projectKey ? state.lastRepoByProject?.[projectKey] : state.lastRepoPath;
+  const preferredRepo = addedTop || (resolvedScoped.length > 0 ? resolvedScoped[0] : void 0) || (projectKey ? state.lastRepoByProject?.[projectKey] : state.lastRepoPath);
   infos.sort((a, b) => {
     if (preferredRepo && a.path === preferredRepo) return -1;
     if (preferredRepo && b.path === preferredRepo) return 1;
@@ -57405,7 +57465,50 @@ async function discoverRepos(extraPath) {
     if (!a.isProjectRepo && b.isProjectRepo) return 1;
     return b.mtimeMs - a.mtimeMs;
   });
-  return infos;
+  let hasMoreSavedRepos = false;
+  if (isScoped) {
+    const includedGroups = new Set(infos.map((i) => i.repoGroupId));
+    for (const p of state.customRepos) {
+      if (!fsSync.existsSync(p)) continue;
+      const gid = await resolveRepoGroupId(p);
+      if (gid && !includedGroups.has(gid)) {
+        hasMoreSavedRepos = true;
+        break;
+      }
+    }
+  }
+  return {
+    repos: infos,
+    scopedRepoPaths: opts.includeAllSaved ? [] : resolvedScoped,
+    lastWorktreeByGroup: state.lastWorktreeByGroup || {},
+    hasMoreSavedRepos
+  };
+}
+async function removeRepoGroupFromState(groupId) {
+  const state = await loadState();
+  const keepIfNotGroup = async (paths) => {
+    const kept = [];
+    for (const p of paths) {
+      if (!fsSync.existsSync(p)) continue;
+      const gid = await resolveRepoGroupId(p);
+      if (gid !== groupId) kept.push(p);
+    }
+    return kept;
+  };
+  state.customRepos = await keepIfNotGroup(state.customRepos);
+  if (state.projectCustomRepos) {
+    for (const key of Object.keys(state.projectCustomRepos)) {
+      state.projectCustomRepos[key] = await keepIfNotGroup(state.projectCustomRepos[key]);
+    }
+  }
+  if (state.lastRepoPath) {
+    const gid = await resolveRepoGroupId(state.lastRepoPath);
+    if (gid === groupId) state.lastRepoPath = void 0;
+  }
+  if (state.lastWorktreeByGroup && state.lastWorktreeByGroup[groupId]) {
+    delete state.lastWorktreeByGroup[groupId];
+  }
+  await saveState(state);
 }
 async function refExists(repoPath, ref) {
   if (!ref || ref === WORKING_REF) return true;
@@ -57772,6 +57875,11 @@ async function getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha) {
   if (projectKey) {
     if (!state.lastRepoByProject) state.lastRepoByProject = {};
     state.lastRepoByProject[projectKey] = repoPath;
+  }
+  const groupId = await resolveRepoGroupId(repoPath);
+  if (groupId) {
+    if (!state.lastWorktreeByGroup) state.lastWorktreeByGroup = {};
+    state.lastWorktreeByGroup[groupId] = repoPath;
   }
   state.selections[repoPath] = { baseRef, headRef, diffMode, commitSha: activeCommitSha };
   await saveState(state);
@@ -58209,7 +58317,8 @@ server.registerTool(
     title: "Branch Review",
     description: "Open the interactive Branch Review side panel to compare any Git branches/refs or worktree changes, inspect diffs, and leave line-level comments synced back to this conversation.",
     inputSchema: {
-      repoPath: external_exports.string().optional().describe("Absolute path to a Git repository or worktree. Optional; auto-discovers if omitted."),
+      repoPath: external_exports.string().optional().describe("Absolute path to the primary Git repository or worktree to open. Optional; auto-discovers if omitted."),
+      repoPaths: external_exports.array(external_exports.string()).optional().describe("Optional list of all Git repository/worktree paths linked to the current project or conversation. Keeps the repo switcher scoped to these repositories."),
       baseRef: external_exports.string().optional().describe('Base branch, tag, or commit ref to compare from (e.g., "main", "develop").'),
       headRef: external_exports.string().optional().describe('Head branch, commit ref, or "__WORKING__" for working tree.'),
       diffMode: DiffModeSchema.optional().describe(
@@ -58227,7 +58336,11 @@ server.registerTool(
     }
   },
   async (args) => {
-    const repos = await discoverRepos(args.repoPath);
+    const scopedInputs = [args.repoPath, ...args.repoPaths || []].filter(
+      (p) => Boolean(p)
+    );
+    const discovered = await discoverRepos({ scopedRepoPaths: scopedInputs });
+    const repos = discovered.repos;
     let selectedRepo = args.repoPath ? await isGitRepo(args.repoPath) : null;
     if (!selectedRepo && repos.length > 0) {
       selectedRepo = repos[0].path;
@@ -58242,7 +58355,10 @@ server.registerTool(
         ],
         structuredContent: {
           repos: [],
-          selectedRepo: null
+          selectedRepo: null,
+          scopedRepoPaths: discovered.scopedRepoPaths,
+          lastWorktreeByGroup: discovered.lastWorktreeByGroup,
+          hasMoreSavedRepos: discovered.hasMoreSavedRepos
         }
       };
     }
@@ -58271,6 +58387,9 @@ server.registerTool(
       structuredContent: {
         repos,
         selectedRepo,
+        scopedRepoPaths: discovered.scopedRepoPaths,
+        lastWorktreeByGroup: savedState.lastWorktreeByGroup || discovered.lastWorktreeByGroup,
+        hasMoreSavedRepos: discovered.hasMoreSavedRepos,
         refs,
         summary,
         comments,
@@ -58327,15 +58446,21 @@ server.registerTool(
   "app_list_repos",
   {
     title: "List Git Repositories & Worktrees",
-    description: "Discover local Git repos and worktrees, optionally adding a custom path.",
+    description: "Discover local Git repos and worktrees, optionally scoping to workspace paths, adding a path, or removing a saved repository group.",
     inputSchema: {
-      extraPath: external_exports.string().optional()
+      extraPath: external_exports.string().optional(),
+      scopedRepoPaths: external_exports.array(external_exports.string()).optional(),
+      includeAllSaved: external_exports.boolean().optional(),
+      removeRepoGroupId: external_exports.string().optional()
     },
     _meta: APP_ONLY_META
   },
-  async ({ extraPath }) => {
+  async ({ extraPath, scopedRepoPaths, includeAllSaved, removeRepoGroupId }) => {
     let customError;
     let addedPath = null;
+    if (removeRepoGroupId) {
+      await removeRepoGroupFromState(removeRepoGroupId);
+    }
     if (extraPath) {
       const resolved = extraPath.startsWith("~") ? path2.join(os.homedir(), extraPath.slice(1)) : path2.resolve(extraPath);
       addedPath = await isGitRepo(resolved);
@@ -58343,10 +58468,31 @@ server.registerTool(
         customError = `Not a valid Git repository: ${resolved}`;
       }
     }
-    const repos = await discoverRepos(addedPath || void 0);
+    const filteredScoped = [];
+    if (scopedRepoPaths && scopedRepoPaths.length > 0) {
+      for (const p of scopedRepoPaths) {
+        if (removeRepoGroupId) {
+          const gid = await resolveRepoGroupId(p);
+          if (gid === removeRepoGroupId) continue;
+        }
+        filteredScoped.push(p);
+      }
+    }
+    const discovered = await discoverRepos({
+      extraPath: addedPath || void 0,
+      scopedRepoPaths: filteredScoped.length > 0 ? filteredScoped : void 0,
+      includeAllSaved
+    });
     return {
-      content: [{ type: "text", text: `Found ${repos.length} repositories.` }],
-      structuredContent: { repos, addedPath, error: customError }
+      content: [{ type: "text", text: `Found ${discovered.repos.length} repositories.` }],
+      structuredContent: {
+        repos: discovered.repos,
+        scopedRepoPaths: discovered.scopedRepoPaths,
+        lastWorktreeByGroup: discovered.lastWorktreeByGroup,
+        hasMoreSavedRepos: discovered.hasMoreSavedRepos,
+        addedPath,
+        error: customError
+      }
     };
   }
 );

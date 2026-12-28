@@ -11,11 +11,20 @@ interface RepoInfo {
   path: string;
   name: string;
   parentLabel: string;
+  repoGroupId?: string;
   repoGroup?: string;
+  worktreeLabel?: string;
+  isMainWorktree?: boolean;
   branch: string;
   dirtyCount: number;
   mtimeMs: number;
   isProjectRepo?: boolean;
+}
+
+interface RepoGroup {
+  groupId: string;
+  name: string;
+  items: RepoInfo[];
 }
 
 interface RefItem {
@@ -190,6 +199,9 @@ interface SearchMatch {
 // Application state
 const state = {
   repos: [] as RepoInfo[],
+  scopedRepoPaths: [] as string[],
+  lastWorktreeByGroup: {} as Record<string, string>,
+  hasMoreSavedRepos: false,
   selectedRepo: '' as string,
   refs: null as RefsData | null,
   baseRef: '',
@@ -235,7 +247,7 @@ const state = {
   sidebarWidth: 245,
   fileFilter: '',
   customPathOpen: false,
-  openPicker: null as 'repo' | 'base' | 'head' | 'mode' | 'ctx' | null,
+  openPicker: null as 'repo' | 'worktree' | 'base' | 'head' | 'mode' | 'ctx' | null,
   modePopoverView: 'menu' as 'menu' | 'commits',
   pickerQuery: '',
   commitQuery: '',
@@ -464,7 +476,23 @@ function extractCodeSnippet(filePath: string, side: 'new' | 'old', startLine: nu
 async function applyInitialPayload(payload: Record<string, unknown>) {
   state.initializedFromTool = true;
   if (Array.isArray(payload.repos)) state.repos = payload.repos as RepoInfo[];
-  if (typeof payload.selectedRepo === 'string') state.selectedRepo = payload.selectedRepo;
+  state.scopedRepoPaths = Array.isArray(payload.scopedRepoPaths)
+    ? (payload.scopedRepoPaths as string[])
+    : [];
+  if (payload.lastWorktreeByGroup && typeof payload.lastWorktreeByGroup === 'object') {
+    state.lastWorktreeByGroup = {
+      ...(payload.lastWorktreeByGroup as Record<string, string>),
+    };
+  }
+  state.hasMoreSavedRepos = Boolean(payload.hasMoreSavedRepos);
+  if (typeof payload.selectedRepo === 'string') {
+    state.selectedRepo = payload.selectedRepo;
+    const active = state.repos.find((r) => r.path === state.selectedRepo);
+    if (active) {
+      const gid = active.repoGroupId || active.repoGroup || active.name;
+      state.lastWorktreeByGroup[gid] = active.path;
+    }
+  }
   if (payload.refs) {
     state.refs = payload.refs as RefsData;
     state.baseRef = state.refs.suggestedBase;
@@ -518,6 +546,11 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
 
 async function selectRepo(repoPath: string) {
   state.selectedRepo = repoPath;
+  const active = state.repos.find((r) => r.path === repoPath);
+  if (active) {
+    const gid = active.repoGroupId || active.repoGroup || active.name;
+    state.lastWorktreeByGroup[gid] = repoPath;
+  }
   state.error = '';
   state.loadingSummary = true;
   state.fileDiffCache.clear();
@@ -1956,63 +1989,180 @@ function renderCommitBannerHtml(): string {
   `;
 }
 
-function renderRepoPopoverHtml(): string {
+function getRepoGroups(): RepoGroup[] {
+  const map = new Map<string, RepoGroup>();
+  for (const r of state.repos) {
+    const groupId = r.repoGroupId || r.repoGroup || r.name;
+    const name = r.repoGroup || r.name;
+    const existing = map.get(groupId);
+    if (existing) {
+      existing.items.push(r);
+    } else {
+      map.set(groupId, { groupId, name, items: [r] });
+    }
+  }
+  return Array.from(map.values());
+}
+
+function getWorktreeDisplayName(r: RepoInfo): string {
+  return r.worktreeLabel || r.parentLabel || r.name;
+}
+
+function renderRepoPopoverHtml(groups: RepoGroup[], activeGroupId: string): string {
   if (state.openPicker !== 'repo') return '';
   const q = state.pickerQuery.trim().toLowerCase();
   const filtered = q
-    ? state.repos.filter(
-        (r) =>
-          r.parentLabel.toLowerCase().includes(q) ||
-          r.name.toLowerCase().includes(q) ||
-          (r.repoGroup || '').toLowerCase().includes(q) ||
-          r.branch.toLowerCase().includes(q) ||
-          r.path.toLowerCase().includes(q)
+    ? groups.filter(
+        (g) =>
+          g.name.toLowerCase().includes(q) ||
+          g.items.some(
+            (r) =>
+              getWorktreeDisplayName(r).toLowerCase().includes(q) ||
+              r.branch.toLowerCase().includes(q) ||
+              r.path.toLowerCase().includes(q)
+          )
       )
-    : state.repos;
+    : groups;
 
-  // Group by main repository name (repoGroup) preserving discovery order
-  const groups = new Map<string, RepoInfo[]>();
-  for (const r of filtered) {
-    const g = r.repoGroup || r.name;
-    const arr = groups.get(g);
-    if (arr) arr.push(r);
-    else groups.set(g, [r]);
-  }
-
-  const sections: string[] = [];
-  for (const [groupName, items] of groups.entries()) {
-    if (groups.size > 1 || items.length > 1) {
-      sections.push(
-        `<div class="ref-group-label">${esc(groupName)}${items.length > 1 ? ` (${items.length})` : ''}</div>`
-      );
-    }
-    for (const r of items) {
-      const active = r.path === state.selectedRepo ? 'active' : '';
-      const dirty = r.dirtyCount > 0 ? ` *${r.dirtyCount}` : '';
-      sections.push(`
-        <div class="ref-option repo-option ${active}" data-pick-repo="${esc(r.path)}" title="${esc(r.path)}">
+  const canRemove = groups.length > 1 || state.scopedRepoPaths.length === 0;
+  const rows = filtered
+    .map((g) => {
+      const active = g.groupId === activeGroupId ? 'active' : '';
+      const rememberedPath = state.lastWorktreeByGroup[g.groupId];
+      const preview =
+        g.items.find((r) => r.path === state.selectedRepo) ||
+        g.items.find((r) => r.path === rememberedPath) ||
+        g.items[0];
+      const wtCountLabel =
+        g.items.length > 1
+          ? state.isZh
+            ? `${g.items.length} 个 worktree`
+            : `${g.items.length} worktrees`
+          : preview?.branch || '';
+      const subLine =
+        g.items.length > 1 && preview
+          ? `${getWorktreeDisplayName(preview)} · ${preview.branch}`
+          : preview?.path || '';
+      return `
+        <div class="ref-option repo-group-option ${active}" data-pick-repo-group="${esc(g.groupId)}" title="${esc(preview?.path || g.name)}">
           <div class="repo-option-main">
-            <span class="ref-option-name">${esc(r.parentLabel)}</span>
-            <span class="repo-option-branch">${esc(r.branch)}${dirty}</span>
+            <div class="repo-option-top">
+              <span class="ref-option-name">${esc(g.name)}</span>
+              <span class="repo-wt-count">${esc(wtCountLabel)}</span>
+            </div>
+            <span class="repo-option-branch">${esc(subLine)}</span>
           </div>
-          ${active ? '<span class="ref-option-meta">✓</span>' : ''}
+          <div class="repo-option-actions">
+            ${active ? '<span class="ref-option-meta">✓</span>' : ''}
+            ${
+              canRemove
+                ? `<button class="repo-remove-btn" data-remove-repo-group="${esc(g.groupId)}" title="${
+                    state.isZh ? '从列表中移除该仓库' : 'Remove repository from list'
+                  }">×</button>`
+                : ''
+            }
+          </div>
         </div>
-      `);
-    }
+      `;
+    })
+    .join('');
+
+  const footerActions: string[] = [
+    `<button class="btn repo-popover-foot-btn" id="btn-repo-pop-add">+ ${
+      state.isZh ? '添加仓库路径' : 'Add repository'
+    }</button>`,
+  ];
+  if (state.hasMoreSavedRepos) {
+    footerActions.push(
+      `<button class="btn repo-popover-foot-btn" id="btn-repo-pop-all">${
+        state.isZh ? '显示全部历史仓库' : 'Show all saved'
+      }</button>`
+    );
   }
 
   return `
     <div class="ref-popover repo-popover" id="repo-popover">
-      <div class="ref-popover-head">
-        <input type="text" class="ref-popover-search" id="repo-popover-search" value="${esc(state.pickerQuery)}" placeholder="${
-          state.isZh ? '搜索仓库 / Worktree / 分支…' : 'Filter repos, worktrees, or branches…'
-        }" />
-      </div>
-      <div class="ref-popover-list" style="max-height:320px;">
+      ${
+        groups.length > 3 || state.pickerQuery
+          ? `<div class="ref-popover-head">
+               <input type="text" class="ref-popover-search" id="repo-popover-search" value="${esc(state.pickerQuery)}" placeholder="${
+                 state.isZh ? '搜索仓库…' : 'Filter repositories…'
+               }" />
+             </div>`
+          : ''
+      }
+      <div class="ref-popover-list" style="max-height:280px;">
+        <div class="ref-group-label">${
+          state.isZh
+            ? `仓库 (${filtered.length})`
+            : `Repositories (${filtered.length})`
+        }</div>
         ${
-          sections.join('') ||
+          rows ||
           `<div class="empty-state" style="padding:14px">${
             state.isZh ? '没有匹配的仓库' : 'No matching repositories'
+          }</div>`
+        }
+      </div>
+      <div class="repo-popover-footer">
+        ${footerActions.join('')}
+      </div>
+    </div>
+  `;
+}
+
+function renderWorktreePopoverHtml(activeGroup: RepoGroup | undefined): string {
+  if (state.openPicker !== 'worktree' || !activeGroup) return '';
+  const q = state.pickerQuery.trim().toLowerCase();
+  const filtered = q
+    ? activeGroup.items.filter(
+        (r) =>
+          getWorktreeDisplayName(r).toLowerCase().includes(q) ||
+          r.parentLabel.toLowerCase().includes(q) ||
+          r.branch.toLowerCase().includes(q) ||
+          r.path.toLowerCase().includes(q)
+      )
+    : activeGroup.items;
+
+  const rows = filtered
+    .map((r) => {
+      const active = r.path === state.selectedRepo ? 'active' : '';
+      const dirty = r.dirtyCount > 0 ? ` *${r.dirtyCount}` : '';
+      const mainPill = r.isMainWorktree
+        ? `<span class="wt-main-pill">main</span>`
+        : '';
+      return `
+        <div class="ref-option worktree-option ${active}" data-pick-worktree="${esc(r.path)}" title="${esc(r.path)}">
+          <div class="repo-option-main">
+            <div class="repo-option-top">
+              <span class="ref-option-name">${esc(getWorktreeDisplayName(r))}</span>
+              ${mainPill}
+            </div>
+            <span class="repo-option-branch">${esc(r.branch)}${dirty}</span>
+          </div>
+          ${active ? '<span class="ref-option-meta">✓</span>' : ''}
+        </div>
+      `;
+    })
+    .join('');
+
+  return `
+    <div class="ref-popover worktree-popover" id="worktree-popover">
+      <div class="ref-popover-head">
+        <input type="text" class="ref-popover-search" id="worktree-popover-search" value="${esc(state.pickerQuery)}" placeholder="${
+          state.isZh
+            ? `筛选 ${activeGroup.name} 的 worktree 或分支 (${activeGroup.items.length})…`
+            : `Filter ${activeGroup.name} worktrees or branches (${activeGroup.items.length})…`
+        }" />
+      </div>
+      <div class="ref-popover-list" style="max-height:340px;">
+        <div class="ref-group-label">${esc(activeGroup.name)} · ${
+          state.isZh ? `${filtered.length} 个 worktree` : `${filtered.length} worktrees`
+        }</div>
+        ${
+          rows ||
+          `<div class="empty-state" style="padding:14px">${
+            state.isZh ? '没有匹配的 worktree' : 'No matching worktrees'
           }</div>`
         }
       </div>
@@ -2024,24 +2174,52 @@ function renderHeader() {
   const el = document.getElementById('header');
   if (!el) return;
 
-  const activeRepo = state.repos.find((r) => r.path === state.selectedRepo);
-  const distinctGroups = new Set(state.repos.map((r) => r.repoGroup || r.name)).size;
+  const repoGroups = getRepoGroups();
+  const activeRepo = state.repos.find((r) => r.path === state.selectedRepo) || state.repos[0];
+  const activeGroupId = activeRepo
+    ? activeRepo.repoGroupId || activeRepo.repoGroup || activeRepo.name
+    : '';
+  const activeGroup = repoGroups.find((g) => g.groupId === activeGroupId);
+  const hasMultipleWorktrees = Boolean(activeGroup && activeGroup.items.length > 1);
+
   const repoCountBadge =
-    distinctGroups > 1
+    repoGroups.length > 1
       ? `<span class="repo-count-badge" title="${
           state.isZh
-            ? `当前项目关联了 ${distinctGroups} 个仓库（共 ${state.repos.length} 个工作区），点击切换`
-            : `${distinctGroups} repositories (${state.repos.length} worktrees) linked — click to switch`
-        }">${distinctGroups} repos</span>`
-      : state.repos.length > 1
-        ? `<span class="repo-count-badge">${state.repos.length}</span>`
-        : '';
+            ? `共 ${repoGroups.length} 个仓库，点击切换仓库`
+            : `${repoGroups.length} repositories — click to switch`
+        }">${repoGroups.length}</span>`
+      : '';
 
-  const repoTriggerLabel = activeRepo
-    ? `${activeRepo.parentLabel} (${activeRepo.branch}${activeRepo.dirtyCount > 0 ? ` *${activeRepo.dirtyCount}` : ''})`
+  const repoTriggerLabel = activeGroup
+    ? hasMultipleWorktrees
+      ? activeGroup.name
+      : `${activeGroup.name}${activeRepo ? ` (${activeRepo.branch})` : ''}`
     : state.repos.length === 0
       ? 'No Git repo detected'
       : 'Select repository';
+
+  const wtTriggerLabel = activeRepo
+    ? `${getWorktreeDisplayName(activeRepo)}${
+        activeRepo.branch && activeRepo.branch !== getWorktreeDisplayName(activeRepo)
+          ? ` · ${activeRepo.branch}`
+          : ''
+      }`
+    : '';
+
+  const worktreePickerHtml = hasMultipleWorktrees
+    ? `<div class="worktree-picker-wrap">
+         <button class="ref-trigger worktree-trigger" id="btn-pick-worktree" title="${esc(
+           activeRepo?.path || ''
+         )}">
+           <span class="ref-trigger-prefix">wt:</span>
+           <span class="ref-trigger-val">${esc(wtTriggerLabel)}</span>
+           <span class="repo-count-badge wt-count-badge">${activeGroup!.items.length}</span>
+           <span class="ref-trigger-caret">▾</span>
+         </button>
+         ${renderWorktreePopoverHtml(activeGroup)}
+       </div>`
+    : '';
 
   const headDisplay =
     state.diffMode === 'working' || state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
@@ -2061,14 +2239,20 @@ function renderHeader() {
   el.innerHTML = `
     <div class="toolbar-row">
       <button class="btn btn-icon ${state.sidebarOpen ? 'btn-active' : ''}" id="btn-sidebar" title="Toggle file sidebar">☰</button>
-      <div class="repo-picker-wrap">
-        <button class="ref-trigger repo-trigger" id="btn-pick-repo" title="${esc(state.selectedRepo || 'Switch repository or worktree')}">
+      <div class="repo-picker-wrap ${hasMultipleWorktrees ? 'compact' : ''}">
+        <button class="ref-trigger repo-trigger" id="btn-pick-repo" title="${esc(
+          activeGroup
+            ? `${activeGroup.name}${state.selectedRepo ? ` — ${state.selectedRepo}` : ''}`
+            : 'Switch repository'
+        )}">
+          <span class="ref-trigger-prefix">repo:</span>
           <span class="ref-trigger-val">${esc(repoTriggerLabel)}</span>
           ${repoCountBadge}
           <span class="ref-trigger-caret">▾</span>
         </button>
-        ${renderRepoPopoverHtml()}
+        ${renderRepoPopoverHtml(repoGroups, activeGroupId)}
       </div>
+      ${worktreePickerHtml}
       <button class="btn btn-icon" id="btn-custom-path" title="Add repository / worktree path">+</button>
       <button class="btn btn-icon" id="btn-refresh" title="Refresh diff now">↻</button>
       <button class="btn ${state.autoSync ? 'btn-active' : ''}" id="btn-auto-sync" title="${
@@ -2141,6 +2325,21 @@ function renderHeader() {
     renderSidebar();
   });
 
+  const selectRepoGroupById = (groupId: string) => {
+    const group = repoGroups.find((g) => g.groupId === groupId);
+    if (!group || group.items.length === 0) return;
+    if (group.groupId === activeGroupId) {
+      state.openPicker = null;
+      renderHeader();
+      return;
+    }
+    const remembered = state.lastWorktreeByGroup[groupId];
+    const target =
+      group.items.find((r) => r.path === remembered)?.path || group.items[0].path;
+    state.openPicker = null;
+    selectRepo(target);
+  };
+
   el.querySelector('#btn-pick-repo')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
     state.openPicker = state.openPicker === 'repo' ? null : 'repo';
@@ -2148,6 +2347,16 @@ function renderHeader() {
     renderHeader();
     if (state.openPicker === 'repo') {
       (document.getElementById('repo-popover-search') as HTMLInputElement | null)?.focus();
+    }
+  });
+
+  el.querySelector('#btn-pick-worktree')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    state.openPicker = state.openPicker === 'worktree' ? null : 'worktree';
+    state.pickerQuery = '';
+    renderHeader();
+    if (state.openPicker === 'worktree') {
+      (document.getElementById('worktree-popover-search') as HTMLInputElement | null)?.focus();
     }
   });
 
@@ -2168,8 +2377,102 @@ function renderHeader() {
       state.openPicker = null;
       renderHeader();
     } else if (ev.key === 'Enter') {
-      const firstOpt = el.querySelector('.repo-option');
-      const val = firstOpt?.getAttribute('data-pick-repo');
+      const firstOpt = el.querySelector('.repo-group-option');
+      const gid = firstOpt?.getAttribute('data-pick-repo-group');
+      if (gid) selectRepoGroupById(gid);
+    }
+  });
+
+  el.querySelectorAll('.repo-group-option').forEach((opt) => {
+    opt.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const gid = opt.getAttribute('data-pick-repo-group');
+      if (gid) selectRepoGroupById(gid);
+    });
+  });
+
+  el.querySelectorAll('.repo-remove-btn').forEach((btn) => {
+    btn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      const gid = btn.getAttribute('data-remove-repo-group');
+      if (!gid) return;
+      try {
+        const res = await callTool<{
+          repos: RepoInfo[];
+          scopedRepoPaths?: string[];
+          lastWorktreeByGroup?: Record<string, string>;
+          hasMoreSavedRepos?: boolean;
+        }>('app_list_repos', {
+          removeRepoGroupId: gid,
+          scopedRepoPaths: state.scopedRepoPaths.length > 0 ? state.scopedRepoPaths : undefined,
+        });
+        state.repos = res.repos || [];
+        state.scopedRepoPaths = res.scopedRepoPaths || [];
+        if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
+        state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
+        if (!state.repos.some((r) => r.path === state.selectedRepo)) {
+          state.openPicker = null;
+          if (state.repos.length > 0) {
+            await selectRepo(state.repos[0].path);
+            return;
+          }
+          state.selectedRepo = '';
+          state.summary = null;
+        }
+        renderAll();
+      } catch (e) {
+        showToast(e instanceof Error ? e.message : String(e));
+      }
+    });
+  });
+
+  el.querySelector('#btn-repo-pop-add')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    state.openPicker = null;
+    state.customPathOpen = true;
+    renderHeader();
+    (document.getElementById('custom-path-input') as HTMLInputElement | null)?.focus();
+  });
+
+  el.querySelector('#btn-repo-pop-all')?.addEventListener('click', async (ev) => {
+    ev.stopPropagation();
+    try {
+      const res = await callTool<{
+        repos: RepoInfo[];
+        scopedRepoPaths?: string[];
+        lastWorktreeByGroup?: Record<string, string>;
+        hasMoreSavedRepos?: boolean;
+      }>('app_list_repos', { includeAllSaved: true });
+      state.repos = res.repos || [];
+      state.scopedRepoPaths = [];
+      if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
+      state.hasMoreSavedRepos = false;
+      renderHeader();
+      (document.getElementById('repo-popover-search') as HTMLInputElement | null)?.focus();
+    } catch (e) {
+      showToast(e instanceof Error ? e.message : String(e));
+    }
+  });
+
+  const wtSearch = el.querySelector('#worktree-popover-search') as HTMLInputElement | null;
+  wtSearch?.addEventListener('click', (ev) => ev.stopPropagation());
+  wtSearch?.addEventListener('input', () => {
+    state.pickerQuery = wtSearch.value;
+    const pos = wtSearch.selectionStart;
+    renderHeader();
+    const nextInp = document.getElementById('worktree-popover-search') as HTMLInputElement | null;
+    if (nextInp) {
+      nextInp.focus();
+      if (pos !== null) nextInp.setSelectionRange(pos, pos);
+    }
+  });
+  wtSearch?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      state.openPicker = null;
+      renderHeader();
+    } else if (ev.key === 'Enter') {
+      const firstOpt = el.querySelector('.worktree-option');
+      const val = firstOpt?.getAttribute('data-pick-worktree');
       if (val) {
         state.openPicker = null;
         selectRepo(val);
@@ -2177,10 +2480,10 @@ function renderHeader() {
     }
   });
 
-  el.querySelectorAll('.repo-option').forEach((opt) => {
+  el.querySelectorAll('.worktree-option').forEach((opt) => {
     opt.addEventListener('click', (ev) => {
       ev.stopPropagation();
-      const val = opt.getAttribute('data-pick-repo');
+      const val = opt.getAttribute('data-pick-worktree');
       state.openPicker = null;
       if (val && val !== state.selectedRepo) {
         selectRepo(val);
@@ -2209,16 +2512,26 @@ function renderHeader() {
     const raw = input?.value.trim();
     if (!raw) return;
     try {
-      const res = await callTool<{ repos: RepoInfo[]; addedPath?: string; error?: string }>(
-        'app_list_repos',
-        { extraPath: raw }
-      );
+      const res = await callTool<{
+        repos: RepoInfo[];
+        scopedRepoPaths?: string[];
+        lastWorktreeByGroup?: Record<string, string>;
+        hasMoreSavedRepos?: boolean;
+        addedPath?: string;
+        error?: string;
+      }>('app_list_repos', {
+        extraPath: raw,
+        scopedRepoPaths: state.scopedRepoPaths.length > 0 ? state.scopedRepoPaths : undefined,
+      });
       if (res.error) {
         state.error = res.error;
         renderDiffPane();
         return;
       }
       state.repos = res.repos;
+      if (Array.isArray(res.scopedRepoPaths)) state.scopedRepoPaths = res.scopedRepoPaths;
+      if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
+      state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
       state.customPathOpen = false;
       if (res.addedPath) {
         await selectRepo(res.addedPath);
@@ -2238,9 +2551,19 @@ function renderHeader() {
 
   el.querySelector('#btn-refresh')?.addEventListener('click', async () => {
     try {
-      const res = await callTool<{ repos: RepoInfo[] }>('app_list_repos', {});
+      const res = await callTool<{
+        repos: RepoInfo[];
+        scopedRepoPaths?: string[];
+        lastWorktreeByGroup?: Record<string, string>;
+        hasMoreSavedRepos?: boolean;
+      }>('app_list_repos', {
+        scopedRepoPaths: state.scopedRepoPaths.length > 0 ? state.scopedRepoPaths : undefined,
+      });
       if (Array.isArray(res.repos) && res.repos.length > 0) {
         state.repos = res.repos;
+        if (Array.isArray(res.scopedRepoPaths)) state.scopedRepoPaths = res.scopedRepoPaths;
+        if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
+        state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
         if (!state.repos.some((r) => r.path === state.selectedRepo)) {
           await selectRepo(state.repos[0].path);
           return;
@@ -3971,8 +4294,16 @@ async function init() {
   window.setTimeout(async () => {
     if (!state.initializedFromTool && state.repos.length === 0) {
       try {
-        const res = await callTool<{ repos: RepoInfo[] }>('app_list_repos', {});
+        const res = await callTool<{
+          repos: RepoInfo[];
+          scopedRepoPaths?: string[];
+          lastWorktreeByGroup?: Record<string, string>;
+          hasMoreSavedRepos?: boolean;
+        }>('app_list_repos', {});
         state.repos = res.repos || [];
+        state.scopedRepoPaths = res.scopedRepoPaths || [];
+        if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
+        state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
         if (state.repos.length > 0) {
           await selectRepo(state.repos[0].path);
         } else {

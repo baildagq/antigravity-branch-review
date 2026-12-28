@@ -18,11 +18,16 @@ Branch Review side panel or read pending inline review comments.
 1. Determine the Git repository or worktree path the user is currently working
    on in this conversation (if the user named a specific worktree path, use
    that; otherwise use the active workspace root).
-2. Call `open_branch_review` with `repoPath` set to that absolute path, plus
-   `baseRef`, `headRef`, and `diffMode` (`"three-dot"`, `"two-dot"`, or
-   `"working"`) when the user specifies them.
-   - Omit `baseRef` / `headRef` if unspecified so Branch Review auto-detects
-     the closest base branch or restores the repository's last selection.
+2. Call `open_branch_review` with:
+   - `repoPath`: the primary repository or worktree absolute path to open.
+   - `repoPaths`: all Git repository / workspace root paths linked to the
+     current project or conversation (even if there is only one, or multiple
+     repos in the same project). This keeps the Repository Switcher strictly
+     scoped to the current project without mixing in unrelated repos.
+   - `baseRef`, `headRef`, and `diffMode` (`"three-dot"`, `"two-dot"`, or
+     `"working"`) when the user specifies them; omit them otherwise so Branch
+     Review auto-detects the closest base branch or restores the repository's
+     last selection.
 3. Remind the user they can leave line or multi-line (`Shift+Click`) comments
    in the side panel and click **Attach to Chat** or **Send to Agent**.
 

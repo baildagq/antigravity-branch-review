@@ -161,22 +161,43 @@ select:focus, input[type="text"]:focus, textarea:focus {
   position: relative;
   display: inline-flex;
   align-items: center;
-  flex: 1 1 220px;
-  max-width: 520px;
-  min-width: 160px;
+  flex: 0 1 280px;
+  max-width: 340px;
+  min-width: 110px;
 }
 
-.repo-trigger {
+.repo-picker-wrap.compact {
+  flex: 0 1 auto;
+  max-width: 210px;
+  min-width: 96px;
+}
+
+.worktree-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 180px;
+  max-width: 360px;
+  min-width: 120px;
+}
+
+.repo-trigger,
+.worktree-trigger {
   width: 100%;
   justify-content: space-between;
   font-weight: 500;
 }
 
-.repo-trigger .ref-trigger-val {
+.repo-trigger .ref-trigger-val,
+.worktree-trigger .ref-trigger-val {
   flex: 1 1 auto;
   text-align: left;
   font-family: inherit;
   font-size: 12px;
+  font-weight: 600;
+}
+
+.worktree-trigger .ref-trigger-val {
   font-weight: 500;
 }
 
@@ -191,7 +212,17 @@ select:focus, input[type="text"]:focus, textarea:focus {
   line-height: 1.4;
 }
 
+.wt-count-badge {
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+}
+
 .repo-popover {
+  width: 330px;
+  max-width: 86vw;
+}
+
+.worktree-popover {
   width: 380px;
   max-width: 88vw;
 }
@@ -201,7 +232,33 @@ select:focus, input[type="text"]:focus, textarea:focus {
   flex-direction: column;
   min-width: 0;
   flex: 1 1 auto;
-  gap: 1px;
+  gap: 2px;
+}
+
+.repo-option-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.repo-wt-count {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.wt-main-pill {
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border-secondary);
+  color: var(--text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.45;
 }
 
 .repo-option-branch {
@@ -211,6 +268,56 @@ select:focus, input[type="text"]:focus, textarea:focus {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.repo-option-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.repo-remove-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.12s, background 0.12s, color 0.12s;
+}
+
+.repo-group-option:hover .repo-remove-btn,
+.repo-remove-btn:focus {
+  opacity: 1;
+}
+
+.repo-remove-btn:hover {
+  background: var(--danger-soft, rgba(239, 68, 68, 0.12));
+  color: var(--danger, #dc2626);
+}
+
+.repo-popover-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px;
+  border-top: 1px solid var(--border-secondary);
+  background: var(--bg-secondary);
+}
+
+.repo-popover-foot-btn {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11px;
 }
 
 .ref-picker-wrap {
