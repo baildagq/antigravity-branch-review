@@ -157,11 +157,60 @@ select:focus, input[type="text"]:focus, textarea:focus {
   box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.2);
 }
 
-.repo-select {
+.repo-picker-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
   flex: 1 1 220px;
   max-width: 520px;
   min-width: 160px;
+}
+
+.repo-trigger {
+  width: 100%;
+  justify-content: space-between;
   font-weight: 500;
+}
+
+.repo-trigger .ref-trigger-val {
+  flex: 1 1 auto;
+  text-align: left;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.repo-count-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft, rgba(59, 130, 246, 0.12));
+  color: var(--accent-solid, #2563eb);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.repo-popover {
+  width: 380px;
+  max-width: 88vw;
+}
+
+.repo-option-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 1px;
+}
+
+.repo-option-branch {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ref-picker-wrap {

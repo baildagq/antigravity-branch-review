@@ -11,9 +11,11 @@ interface RepoInfo {
   path: string;
   name: string;
   parentLabel: string;
+  repoGroup?: string;
   branch: string;
   dirtyCount: number;
   mtimeMs: number;
+  isProjectRepo?: boolean;
 }
 
 interface RefItem {
@@ -233,7 +235,7 @@ const state = {
   sidebarWidth: 245,
   fileFilter: '',
   customPathOpen: false,
-  openPicker: null as 'base' | 'head' | 'mode' | 'ctx' | null,
+  openPicker: null as 'repo' | 'base' | 'head' | 'mode' | 'ctx' | null,
   modePopoverView: 'menu' as 'menu' | 'commits',
   pickerQuery: '',
   commitQuery: '',
@@ -1954,17 +1956,92 @@ function renderCommitBannerHtml(): string {
   `;
 }
 
+function renderRepoPopoverHtml(): string {
+  if (state.openPicker !== 'repo') return '';
+  const q = state.pickerQuery.trim().toLowerCase();
+  const filtered = q
+    ? state.repos.filter(
+        (r) =>
+          r.parentLabel.toLowerCase().includes(q) ||
+          r.name.toLowerCase().includes(q) ||
+          (r.repoGroup || '').toLowerCase().includes(q) ||
+          r.branch.toLowerCase().includes(q) ||
+          r.path.toLowerCase().includes(q)
+      )
+    : state.repos;
+
+  // Group by main repository name (repoGroup) preserving discovery order
+  const groups = new Map<string, RepoInfo[]>();
+  for (const r of filtered) {
+    const g = r.repoGroup || r.name;
+    const arr = groups.get(g);
+    if (arr) arr.push(r);
+    else groups.set(g, [r]);
+  }
+
+  const sections: string[] = [];
+  for (const [groupName, items] of groups.entries()) {
+    if (groups.size > 1 || items.length > 1) {
+      sections.push(
+        `<div class="ref-group-label">${esc(groupName)}${items.length > 1 ? ` (${items.length})` : ''}</div>`
+      );
+    }
+    for (const r of items) {
+      const active = r.path === state.selectedRepo ? 'active' : '';
+      const dirty = r.dirtyCount > 0 ? ` *${r.dirtyCount}` : '';
+      sections.push(`
+        <div class="ref-option repo-option ${active}" data-pick-repo="${esc(r.path)}" title="${esc(r.path)}">
+          <div class="repo-option-main">
+            <span class="ref-option-name">${esc(r.parentLabel)}</span>
+            <span class="repo-option-branch">${esc(r.branch)}${dirty}</span>
+          </div>
+          ${active ? '<span class="ref-option-meta">✓</span>' : ''}
+        </div>
+      `);
+    }
+  }
+
+  return `
+    <div class="ref-popover repo-popover" id="repo-popover">
+      <div class="ref-popover-head">
+        <input type="text" class="ref-popover-search" id="repo-popover-search" value="${esc(state.pickerQuery)}" placeholder="${
+          state.isZh ? '搜索仓库 / Worktree / 分支…' : 'Filter repos, worktrees, or branches…'
+        }" />
+      </div>
+      <div class="ref-popover-list" style="max-height:320px;">
+        ${
+          sections.join('') ||
+          `<div class="empty-state" style="padding:14px">${
+            state.isZh ? '没有匹配的仓库' : 'No matching repositories'
+          }</div>`
+        }
+      </div>
+    </div>
+  `;
+}
+
 function renderHeader() {
   const el = document.getElementById('header');
   if (!el) return;
 
-  const repoOptions = state.repos
-    .map((r) => {
-      const sel = r.path === state.selectedRepo ? 'selected' : '';
-      const dirty = r.dirtyCount > 0 ? ` *${r.dirtyCount}` : '';
-      return `<option value="${esc(r.path)}" ${sel}>${esc(r.parentLabel)} (${esc(r.branch)}${dirty})</option>`;
-    })
-    .join('');
+  const activeRepo = state.repos.find((r) => r.path === state.selectedRepo);
+  const distinctGroups = new Set(state.repos.map((r) => r.repoGroup || r.name)).size;
+  const repoCountBadge =
+    distinctGroups > 1
+      ? `<span class="repo-count-badge" title="${
+          state.isZh
+            ? `当前项目关联了 ${distinctGroups} 个仓库（共 ${state.repos.length} 个工作区），点击切换`
+            : `${distinctGroups} repositories (${state.repos.length} worktrees) linked — click to switch`
+        }">${distinctGroups} repos</span>`
+      : state.repos.length > 1
+        ? `<span class="repo-count-badge">${state.repos.length}</span>`
+        : '';
+
+  const repoTriggerLabel = activeRepo
+    ? `${activeRepo.parentLabel} (${activeRepo.branch}${activeRepo.dirtyCount > 0 ? ` *${activeRepo.dirtyCount}` : ''})`
+    : state.repos.length === 0
+      ? 'No Git repo detected'
+      : 'Select repository';
 
   const headDisplay =
     state.diffMode === 'working' || state.headRef === WORKING_REF ? 'Working Tree' : state.headRef;
@@ -1984,9 +2061,14 @@ function renderHeader() {
   el.innerHTML = `
     <div class="toolbar-row">
       <button class="btn btn-icon ${state.sidebarOpen ? 'btn-active' : ''}" id="btn-sidebar" title="Toggle file sidebar">☰</button>
-      <select class="repo-select" id="repo-select" title="${esc(state.selectedRepo)}">
-        ${repoOptions || '<option value="">No Git repo detected</option>'}
-      </select>
+      <div class="repo-picker-wrap">
+        <button class="ref-trigger repo-trigger" id="btn-pick-repo" title="${esc(state.selectedRepo || 'Switch repository or worktree')}">
+          <span class="ref-trigger-val">${esc(repoTriggerLabel)}</span>
+          ${repoCountBadge}
+          <span class="ref-trigger-caret">▾</span>
+        </button>
+        ${renderRepoPopoverHtml()}
+      </div>
       <button class="btn btn-icon" id="btn-custom-path" title="Add repository / worktree path">+</button>
       <button class="btn btn-icon" id="btn-refresh" title="Refresh diff now">↻</button>
       <button class="btn ${state.autoSync ? 'btn-active' : ''}" id="btn-auto-sync" title="${
@@ -2059,9 +2141,53 @@ function renderHeader() {
     renderSidebar();
   });
 
-  el.querySelector('#repo-select')?.addEventListener('change', (ev) => {
-    const val = (ev.target as HTMLSelectElement).value;
-    if (val) selectRepo(val);
+  el.querySelector('#btn-pick-repo')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    state.openPicker = state.openPicker === 'repo' ? null : 'repo';
+    state.pickerQuery = '';
+    renderHeader();
+    if (state.openPicker === 'repo') {
+      (document.getElementById('repo-popover-search') as HTMLInputElement | null)?.focus();
+    }
+  });
+
+  const repoSearch = el.querySelector('#repo-popover-search') as HTMLInputElement | null;
+  repoSearch?.addEventListener('click', (ev) => ev.stopPropagation());
+  repoSearch?.addEventListener('input', () => {
+    state.pickerQuery = repoSearch.value;
+    const pos = repoSearch.selectionStart;
+    renderHeader();
+    const nextInp = document.getElementById('repo-popover-search') as HTMLInputElement | null;
+    if (nextInp) {
+      nextInp.focus();
+      if (pos !== null) nextInp.setSelectionRange(pos, pos);
+    }
+  });
+  repoSearch?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      state.openPicker = null;
+      renderHeader();
+    } else if (ev.key === 'Enter') {
+      const firstOpt = el.querySelector('.repo-option');
+      const val = firstOpt?.getAttribute('data-pick-repo');
+      if (val) {
+        state.openPicker = null;
+        selectRepo(val);
+      }
+    }
+  });
+
+  el.querySelectorAll('.repo-option').forEach((opt) => {
+    opt.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const val = opt.getAttribute('data-pick-repo');
+      state.openPicker = null;
+      if (val && val !== state.selectedRepo) {
+        selectRepo(val);
+      } else {
+        renderHeader();
+      }
+    });
   });
 
   el.querySelector('#btn-custom-path')?.addEventListener('click', () => {
@@ -2110,7 +2236,21 @@ function renderHeader() {
     if ((ev as KeyboardEvent).key === 'Enter') submitCustomPath();
   });
 
-  el.querySelector('#btn-refresh')?.addEventListener('click', () => refreshDiff());
+  el.querySelector('#btn-refresh')?.addEventListener('click', async () => {
+    try {
+      const res = await callTool<{ repos: RepoInfo[] }>('app_list_repos', {});
+      if (Array.isArray(res.repos) && res.repos.length > 0) {
+        state.repos = res.repos;
+        if (!state.repos.some((r) => r.path === state.selectedRepo)) {
+          await selectRepo(state.repos[0].path);
+          return;
+        }
+      }
+    } catch {
+      // ignore repo list refresh failure and still refresh current diff
+    }
+    refreshDiff();
+  });
 
   el.querySelector('#btn-auto-sync')?.addEventListener('click', () => {
     state.autoSync = !state.autoSync;

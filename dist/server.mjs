@@ -57147,7 +57147,9 @@ async function loadState() {
   const s = await readJsonFile(STATE_FILE, {});
   return {
     lastRepoPath: s.lastRepoPath,
+    lastRepoByProject: s.lastRepoByProject && typeof s.lastRepoByProject === "object" ? s.lastRepoByProject : {},
     customRepos: Array.isArray(s.customRepos) ? s.customRepos : [],
+    projectCustomRepos: s.projectCustomRepos && typeof s.projectCustomRepos === "object" ? s.projectCustomRepos : {},
     selections: s.selections && typeof s.selections === "object" ? s.selections : {},
     viewedFiles: s.viewedFiles && typeof s.viewedFiles === "object" ? s.viewedFiles : {},
     contextLines: typeof s.contextLines === "number" ? s.contextLines : 10,
@@ -57273,10 +57275,24 @@ async function resolveGitDirFast(repoPath) {
   }
   return null;
 }
-async function getRepoInfo(repoPath) {
+function makeProjectKey(projectRoots) {
+  if (projectRoots.length === 0) return null;
+  const normalized = Array.from(new Set(projectRoots.map((p) => path2.resolve(p)))).sort();
+  return normalized.join("||");
+}
+async function resolveCommonGitDirFast(gitDir) {
+  try {
+    const commonRel = (await fs.readFile(path2.join(gitDir, "commondir"), "utf8")).trim();
+    if (commonRel) return path2.resolve(gitDir, commonRel);
+  } catch {
+  }
+  return gitDir;
+}
+async function getRepoInfo(repoPath, isProjectRepo) {
   try {
     const gitDir = await resolveGitDirFast(repoPath);
     if (!gitDir) return null;
+    const commonGitDir = await resolveCommonGitDirFast(gitDir);
     let branch = "HEAD";
     try {
       const headText = (await fs.readFile(path2.join(gitDir, "HEAD"), "utf8")).trim();
@@ -57304,13 +57320,17 @@ async function getRepoInfo(repoPath) {
     const baseName = path2.basename(repoPath);
     const parentName = path2.basename(path2.dirname(repoPath));
     const parentLabel = parentName && parentName !== os.userInfo().username && parentName !== "/" ? `${parentName}/${baseName}` : baseName;
+    const commonParentName = path2.basename(commonGitDir) === ".git" ? path2.basename(path2.dirname(commonGitDir)) : path2.basename(commonGitDir).replace(/\.git$/i, "");
+    const repoGroup = commonParentName || baseName;
     return {
       path: repoPath,
       name: baseName,
       parentLabel,
+      repoGroup,
       branch,
       dirtyCount: 0,
-      mtimeMs
+      mtimeMs,
+      isProjectRepo
     };
   } catch {
     return null;
@@ -57319,42 +57339,70 @@ async function getRepoInfo(repoPath) {
 async function discoverRepos(extraPath) {
   const home = os.homedir();
   const state = await loadState();
-  const seedPaths = /* @__PURE__ */ new Set();
   const projectRoots = await getProjectRootPaths();
-  for (const r of projectRoots) {
-    seedPaths.add(r);
-  }
-  for (const p of state.customRepos) {
-    if (fsSync.existsSync(p)) seedPaths.add(p);
-  }
-  if (state.lastRepoPath && fsSync.existsSync(state.lastRepoPath)) {
-    seedPaths.add(state.lastRepoPath);
+  const projectKey = makeProjectKey(projectRoots);
+  const projectSeedPaths = new Set(projectRoots);
+  const seedPaths = new Set(projectRoots);
+  if (projectKey) {
+    const projCustom = state.projectCustomRepos?.[projectKey] || [];
+    for (const p of projCustom) {
+      if (fsSync.existsSync(p)) seedPaths.add(p);
+    }
+  } else {
+    for (const p of state.customRepos) {
+      if (fsSync.existsSync(p)) seedPaths.add(p);
+    }
+    if (state.lastRepoPath && fsSync.existsSync(state.lastRepoPath)) {
+      seedPaths.add(state.lastRepoPath);
+    }
   }
   if (extraPath) {
     const resolved = extraPath.startsWith("~") ? path2.join(home, extraPath.slice(1)) : path2.resolve(extraPath);
     const top = await isGitRepo(resolved);
     if (top) {
       seedPaths.add(top);
-      if (!state.customRepos.includes(top)) {
+      if (projectKey) {
+        if (!state.projectCustomRepos) state.projectCustomRepos = {};
+        const list2 = state.projectCustomRepos[projectKey] || [];
+        if (!list2.includes(top)) {
+          state.projectCustomRepos[projectKey] = [top, ...list2].slice(0, 30);
+          await saveState(state);
+        }
+      } else if (!state.customRepos.includes(top)) {
         state.customRepos.unshift(top);
         state.customRepos = state.customRepos.slice(0, 30);
         await saveState(state);
       }
     }
   }
-  const allPaths = /* @__PURE__ */ new Set();
-  const expandedLists = await Promise.all(
-    Array.from(seedPaths).map((p) => expandWorktreesForRepo(p))
-  );
-  for (const list2 of expandedLists) {
-    for (const wt of list2) allPaths.add(wt);
+  const projectExpandedPaths = /* @__PURE__ */ new Set();
+  if (projectSeedPaths.size > 0) {
+    const projLists = await Promise.all(
+      Array.from(projectSeedPaths).map((p) => expandWorktreesForRepo(p))
+    );
+    for (const list2 of projLists) {
+      for (const wt of list2) projectExpandedPaths.add(wt);
+    }
   }
-  const infos = (await Promise.all(Array.from(allPaths).map(getRepoInfo))).filter(
-    (x) => x !== null
-  );
+  const allPaths = new Set(projectExpandedPaths);
+  const remainingSeeds = Array.from(seedPaths).filter((p) => !projectSeedPaths.has(p));
+  if (remainingSeeds.length > 0) {
+    const extraLists = await Promise.all(remainingSeeds.map((p) => expandWorktreesForRepo(p)));
+    for (const list2 of extraLists) {
+      for (const wt of list2) allPaths.add(wt);
+    }
+  }
+  const infos = (await Promise.all(
+    Array.from(allPaths).map(
+      (p) => getRepoInfo(p, projectKey ? projectExpandedPaths.has(p) : void 0)
+    )
+  )).filter((x) => x !== null);
+  const preferredRepo = projectKey ? state.lastRepoByProject?.[projectKey] : state.lastRepoPath;
   infos.sort((a, b) => {
-    if (a.path === state.lastRepoPath) return -1;
-    if (b.path === state.lastRepoPath) return 1;
+    if (preferredRepo && a.path === preferredRepo) return -1;
+    if (preferredRepo && b.path === preferredRepo) return 1;
+    if (a.isProjectRepo && !b.isProjectRepo) return -1;
+    if (!a.isProjectRepo && b.isProjectRepo) return 1;
     return b.mtimeMs - a.mtimeMs;
   });
   return infos;
@@ -57380,14 +57428,14 @@ async function listRefs(repoPath) {
     runGit(repoPath, [
       "for-each-ref",
       "--sort=-committerdate",
-      "--count=80",
+      "--count=2000",
       "--format=%(refname:short)	%(objectname:short)	%(committerdate:relative)",
       "refs/remotes"
     ]).catch(() => ({ stdout: "" })),
     runGit(repoPath, [
       "for-each-ref",
       "--sort=-creatordate",
-      "--count=20",
+      "--count=100",
       "--format=%(refname:short)	%(objectname:short)	%(creatordate:relative)",
       "refs/tags"
     ]).catch(() => ({ stdout: "" })),
@@ -57720,6 +57768,11 @@ async function getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha) {
   const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
   const state = await loadState();
   state.lastRepoPath = repoPath;
+  const projectKey = makeProjectKey(await getProjectRootPaths());
+  if (projectKey) {
+    if (!state.lastRepoByProject) state.lastRepoByProject = {};
+    state.lastRepoByProject[projectKey] = repoPath;
+  }
   state.selections[repoPath] = { baseRef, headRef, diffMode, commitSha: activeCommitSha };
   await saveState(state);
   const scopeKey = makeScopeKey(repoPath, baseRef, headRef, diffMode, activeCommitSha);
