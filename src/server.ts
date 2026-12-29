@@ -1065,7 +1065,7 @@ async function refExists(repoPath: string, ref: string): Promise<boolean> {
 }
 
 async function listRefs(repoPath: string) {
-  const [headRes, localRes, remoteRes, tagRes, originHeadRes] = await Promise.all([
+  const [headRes, localRes, remoteRes, tagRes, originHeadRes, statusRes] = await Promise.all([
     runGit(repoPath, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => ({ stdout: 'HEAD' })),
     runGit(repoPath, [
       'for-each-ref',
@@ -1090,6 +1090,7 @@ async function listRefs(repoPath: string) {
     runGit(repoPath, ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD']).catch(() => ({
       stdout: '',
     })),
+    runGit(repoPath, ['status', '--porcelain']).catch(() => ({ stdout: '' })),
   ]);
 
   const parseList = (out: string) =>
@@ -1108,6 +1109,7 @@ async function listRefs(repoPath: string) {
   const remoteBranches = parseList(remoteRes.stdout);
   const tags = parseList(tagRes.stdout);
   const defaultOriginBranch = originHeadRes.stdout.trim();
+  const hasWorkingChanges = statusRes.stdout.trim().length > 0;
 
   // Smart default baseRef detection:
   // 1. Saved selection for this repo
@@ -1118,6 +1120,11 @@ async function listRefs(repoPath: string) {
   if (saved?.baseRef && (await refExists(repoPath, saved.baseRef))) {
     suggestedBase = saved.baseRef;
   } else {
+    const isIntegrationBranch = (name: string) =>
+      (Boolean(defaultOriginBranch) && name === defaultOriginBranch) ||
+      /^(origin\/)?(main|master|develop|dev|release|prod)$/i.test(name) ||
+      /^(origin\/)?(release|hotfix)\//i.test(name);
+
     const candidateNames = new Set<string>();
     const commonNames = ['main', 'master', 'develop', 'dev'];
     for (const b of localBranches) {
@@ -1133,10 +1140,10 @@ async function listRefs(repoPath: string) {
     if (defaultOriginBranch && defaultOriginBranch !== `origin/${currentBranch}`) {
       candidateNames.add(defaultOriginBranch);
     }
-    for (const b of remoteBranches.slice(0, 15)) {
+    for (const b of remoteBranches) {
       if (
         b.name !== `origin/${currentBranch}` &&
-        /\/(main|master|develop|release)$/i.test(b.name)
+        /^origin\/(main|master|develop|dev|release|prod)$/i.test(b.name)
       ) {
         candidateNames.add(b.name);
       }
@@ -1146,12 +1153,15 @@ async function listRefs(repoPath: string) {
       if (b.name !== currentBranch) candidateNames.add(b.name);
     }
 
-    // Score candidates by fewest commits between merge-base and HEAD (and non-zero commits preferred)
+    // Score candidates by fewest commits between merge-base and HEAD.
+    // Never heavily penalize ahead === 0 on primary integration branches (e.g. origin/master)
+    // because freshly branched worktrees with uncommitted edits sit right on origin/master
+    // while local `master` can be dozens of commits stale.
     let bestRef = '';
     let bestScore = Number.POSITIVE_INFINITY;
     await Promise.all(
       Array.from(candidateNames)
-        .slice(0, 15)
+        .slice(0, 18)
         .map(async (cand) => {
           try {
             const { stdout: mb } = await runGit(repoPath, ['merge-base', cand, 'HEAD']);
@@ -1164,11 +1174,14 @@ async function listRefs(repoPath: string) {
             ]);
             const ahead = parseInt(cnt.trim(), 10);
             if (Number.isNaN(ahead)) return;
-            // Prefer branches where HEAD is > 0 commits ahead and closest (fewest commits)
-            const penalty = ahead === 0 ? 100000 : 0;
-            // Slight preference for local branch over remote if tied
+            const integration = isIntegrationBranch(cand);
+            // Penalize peer non-integration branches at the exact same commit as HEAD
+            const zeroPenalty =
+              ahead === 0 ? (integration ? (hasWorkingChanges ? 0 : 0.2) : 100000) : 0;
+            const nonIntegrationPenalty = integration ? 0 : 2;
+            // Slight preference for local branch over remote ONLY when tied on ahead count
             const remotePenalty = cand.startsWith('origin/') ? 0.5 : 0;
-            const score = ahead + penalty + remotePenalty;
+            const score = ahead + zeroPenalty + nonIntegrationPenalty + remotePenalty;
             if (score < bestScore) {
               bestScore = score;
               bestRef = cand;
@@ -1194,7 +1207,8 @@ async function listRefs(repoPath: string) {
         : 'HEAD';
 
   const suggestedMode: DiffMode =
-    saved?.diffMode || (suggestedHead === WORKING_REF ? 'working' : 'three-dot');
+    saved?.diffMode ||
+    (suggestedHead === WORKING_REF || hasWorkingChanges ? 'working' : 'three-dot');
   const suggestedCommitSha = saved?.commitSha;
 
   return {

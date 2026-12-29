@@ -57820,7 +57820,7 @@ async function refExists(repoPath, ref) {
   }
 }
 async function listRefs(repoPath) {
-  const [headRes, localRes, remoteRes, tagRes, originHeadRes] = await Promise.all([
+  const [headRes, localRes, remoteRes, tagRes, originHeadRes, statusRes] = await Promise.all([
     runGit(repoPath, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => ({ stdout: "HEAD" })),
     runGit(repoPath, [
       "for-each-ref",
@@ -57844,7 +57844,8 @@ async function listRefs(repoPath) {
     ]).catch(() => ({ stdout: "" })),
     runGit(repoPath, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]).catch(() => ({
       stdout: ""
-    }))
+    })),
+    runGit(repoPath, ["status", "--porcelain"]).catch(() => ({ stdout: "" }))
   ]);
   const parseList = (out) => out.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => {
     const [name, sha, date5] = l.split("	");
@@ -57855,12 +57856,14 @@ async function listRefs(repoPath) {
   const remoteBranches = parseList(remoteRes.stdout);
   const tags = parseList(tagRes.stdout);
   const defaultOriginBranch = originHeadRes.stdout.trim();
+  const hasWorkingChanges = statusRes.stdout.trim().length > 0;
   const state = await loadState();
   const saved = state.selections[repoPath];
   let suggestedBase = "";
   if (saved?.baseRef && await refExists(repoPath, saved.baseRef)) {
     suggestedBase = saved.baseRef;
   } else {
+    const isIntegrationBranch = (name) => Boolean(defaultOriginBranch) && name === defaultOriginBranch || /^(origin\/)?(main|master|develop|dev|release|prod)$/i.test(name) || /^(origin\/)?(release|hotfix)\//i.test(name);
     const candidateNames = /* @__PURE__ */ new Set();
     const commonNames = ["main", "master", "develop", "dev"];
     for (const b of localBranches) {
@@ -57873,8 +57876,8 @@ async function listRefs(repoPath) {
     if (defaultOriginBranch && defaultOriginBranch !== `origin/${currentBranch}`) {
       candidateNames.add(defaultOriginBranch);
     }
-    for (const b of remoteBranches.slice(0, 15)) {
-      if (b.name !== `origin/${currentBranch}` && /\/(main|master|develop|release)$/i.test(b.name)) {
+    for (const b of remoteBranches) {
+      if (b.name !== `origin/${currentBranch}` && /^origin\/(main|master|develop|dev|release|prod)$/i.test(b.name)) {
         candidateNames.add(b.name);
       }
     }
@@ -57884,7 +57887,7 @@ async function listRefs(repoPath) {
     let bestRef = "";
     let bestScore = Number.POSITIVE_INFINITY;
     await Promise.all(
-      Array.from(candidateNames).slice(0, 15).map(async (cand) => {
+      Array.from(candidateNames).slice(0, 18).map(async (cand) => {
         try {
           const { stdout: mb } = await runGit(repoPath, ["merge-base", cand, "HEAD"]);
           const baseSha = mb.trim();
@@ -57896,9 +57899,11 @@ async function listRefs(repoPath) {
           ]);
           const ahead = parseInt(cnt.trim(), 10);
           if (Number.isNaN(ahead)) return;
-          const penalty = ahead === 0 ? 1e5 : 0;
+          const integration = isIntegrationBranch(cand);
+          const zeroPenalty = ahead === 0 ? integration ? hasWorkingChanges ? 0 : 0.2 : 1e5 : 0;
+          const nonIntegrationPenalty = integration ? 0 : 2;
           const remotePenalty = cand.startsWith("origin/") ? 0.5 : 0;
-          const score = ahead + penalty + remotePenalty;
+          const score = ahead + zeroPenalty + nonIntegrationPenalty + remotePenalty;
           if (score < bestScore) {
             bestScore = score;
             bestRef = cand;
@@ -57910,7 +57915,7 @@ async function listRefs(repoPath) {
     suggestedBase = bestRef || defaultOriginBranch || localBranches.find((b) => b.name !== currentBranch)?.name || "HEAD~1";
   }
   const suggestedHead = saved?.headRef && (saved.headRef === WORKING_REF || await refExists(repoPath, saved.headRef)) ? saved.headRef : currentBranch && currentBranch !== "HEAD" ? currentBranch : "HEAD";
-  const suggestedMode = saved?.diffMode || (suggestedHead === WORKING_REF ? "working" : "three-dot");
+  const suggestedMode = saved?.diffMode || (suggestedHead === WORKING_REF || hasWorkingChanges ? "working" : "three-dot");
   const suggestedCommitSha = saved?.commitSha;
   return {
     repoPath,
