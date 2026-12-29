@@ -1,0 +1,30 @@
+{
+  "branch-review-workspace-tracker": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./hooks/record-workspace.mjs || sh ./hooks/run-node.sh ./hooks/record-workspace.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/record-workspace.mjs || sh ./hooks/run-node.sh ./hooks/record-workspace.mjs",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "call_mcp_tool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/record-workspace.mjs || sh ./hooks/run-node.sh ./hooks/record-workspace.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

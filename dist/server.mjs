@@ -3867,7 +3867,7 @@ var require_fast_uri = __commonJS({
         normalizeString(uri, options);
       } else if (typeof uri === "object") {
         uri = /** @type {T} */
-        parse3(serialize(uri, options), options);
+        parse4(serialize(uri, options), options);
       }
       return uri;
     }
@@ -3910,8 +3910,8 @@ var require_fast_uri = __commonJS({
     function resolveComponent(base, relative, options, skipNormalization) {
       const target = {};
       if (!skipNormalization) {
-        base = parse3(serialize(base, options), options);
-        relative = parse3(serialize(relative, options), options);
+        base = parse4(serialize(base, options), options);
+        relative = parse4(serialize(relative, options), options);
       }
       options = options || {};
       if (!options.tolerant && relative.scheme) {
@@ -4229,7 +4229,7 @@ var require_fast_uri = __commonJS({
       }
       return { parsed, malformedAuthorityOrPort, malformedPercentEncoding, malformedSchemeSpecific, malformedHost, malformedScheme };
     }
-    function parse3(uri, opts) {
+    function parse4(uri, opts) {
       return parseWithStatus(uri, opts).parsed;
     }
     function normalizeString(uri, opts) {
@@ -4266,7 +4266,7 @@ var require_fast_uri = __commonJS({
       resolveComponent,
       equal,
       serialize,
-      parse: parse3
+      parse: parse4
     };
     module.exports = fastUri;
     module.exports.default = fastUri;
@@ -12981,18 +12981,18 @@ var validateAsync = async (schema, value, _ctx) => {
   return result.issues.length === 0;
 };
 var _encode = (_Err) => {
-  const parse3 = _parse(_Err);
+  const parse4 = _parse(_Err);
   const fn = (schema, value, _ctx, _params) => {
     const ctx = _ctx ? { ..._ctx, direction: "backward" } : { direction: "backward" };
-    return parse3(schema, value, ctx, finalizeParams(fn, _params));
+    return parse4(schema, value, ctx, finalizeParams(fn, _params));
   };
   return fn;
 };
 var encode = /* @__PURE__ */ _encode($ZodRealError);
 var _decode = (_Err) => {
-  const parse3 = _parse(_Err);
+  const parse4 = _parse(_Err);
   const fn = (schema, value, _ctx, _params) => {
-    return parse3(schema, value, _ctx, finalizeParams(fn, _params));
+    return parse4(schema, value, _ctx, finalizeParams(fn, _params));
   };
   return fn;
 };
@@ -14487,7 +14487,7 @@ function capSize(inst, size) {
   if (!caps.length)
     return;
   const cap = Math.min(...caps.map((c) => c[0]));
-  const parse3 = inst._zod.parse;
+  const parse4 = inst._zod.parse;
   inst._zod.parse = (payload, ctx) => {
     const n = size(payload.value);
     if (n > cap && !ctx?.skipChecks && ctx?.direction !== "backward") {
@@ -14501,7 +14501,7 @@ function capSize(inst, size) {
         }
       }
     }
-    return parse3(payload, ctx);
+    return parse4(payload, ctx);
   };
 }
 var arraySize = (input2) => Array.isArray(input2) ? input2.length : -1;
@@ -37766,8 +37766,8 @@ var REBuilder = class {
   escapeRE(str) {
     return str.replace(/[.?*+^$[\]\\(){}|-]/g, "\\$&");
   }
-  nestedPairRE(open3, close2, depth = 4) {
-    const openRE = this.escapeRE(open3);
+  nestedPairRE(open4, close2, depth = 4) {
+    const openRE = this.escapeRE(open4);
     const closeRE = this.escapeRE(close2);
     const atom = `(?:(?!${this.src_ZCc}|${openRE}|${closeRE}).)`;
     let pair = `${openRE}${atom}{0,1000}${closeRE}`;
@@ -55490,12 +55490,12 @@ var Parser = class _Parser {
       this.gullet.macros.set("\\color", "\\textcolor");
     }
     try {
-      var parse3 = this.parseExpression(false);
+      var parse4 = this.parseExpression(false);
       this.expect("EOF");
       if (!this.settings.globalGroup) {
         this.gullet.endGroup();
       }
-      return parse3;
+      return parse4;
     } finally {
       this.gullet.endGroups();
     }
@@ -55509,10 +55509,10 @@ var Parser = class _Parser {
     this.consume();
     this.gullet.pushToken(new Token2("}"));
     this.gullet.pushTokens(tokens);
-    var parse3 = this.parseExpression(false);
+    var parse4 = this.parseExpression(false);
     this.expect("}");
     this.nextToken = oldToken;
-    return parse3;
+    return parse4;
   }
   /**
    * Parses an "expression", which is a list of atoms.
@@ -57126,6 +57126,7 @@ function getDataDir() {
 var DATA_DIR = getDataDir();
 var STATE_FILE = path2.join(DATA_DIR, "state.json");
 var COMMENTS_FILE = path2.join(DATA_DIR, "comments.json");
+var WORKSPACES_FILE = path2.join(DATA_DIR, "workspaces.json");
 async function ensureDataDir() {
   await fs.mkdir(DATA_DIR, { recursive: true });
 }
@@ -57148,6 +57149,7 @@ async function loadState() {
   return {
     lastRepoPath: s.lastRepoPath,
     lastRepoByProject: s.lastRepoByProject && typeof s.lastRepoByProject === "object" ? s.lastRepoByProject : {},
+    lastRepoByConversation: s.lastRepoByConversation && typeof s.lastRepoByConversation === "object" ? s.lastRepoByConversation : {},
     lastWorktreeByGroup: s.lastWorktreeByGroup && typeof s.lastWorktreeByGroup === "object" ? s.lastWorktreeByGroup : {},
     customRepos: Array.isArray(s.customRepos) ? s.customRepos : [],
     projectCustomRepos: s.projectCustomRepos && typeof s.projectCustomRepos === "object" ? s.projectCustomRepos : {},
@@ -57157,6 +57159,209 @@ async function loadState() {
     sidebarWidth: typeof s.sidebarWidth === "number" ? s.sidebarWidth : 245,
     autoSync: typeof s.autoSync === "boolean" ? s.autoSync : true
   };
+}
+async function loadWorkspacesStore() {
+  const raw = await readJsonFile(WORKSPACES_FILE, {});
+  return {
+    byConversation: raw.byConversation && typeof raw.byConversation === "object" ? raw.byConversation : {},
+    byProject: raw.byProject && typeof raw.byProject === "object" ? raw.byProject : {}
+  };
+}
+function extractHostContext(extra, fallbackConversationId) {
+  const meta3 = extra?._meta || {};
+  const convFromMeta = typeof meta3["antigravity.google/conversation_id"] === "string" ? meta3["antigravity.google/conversation_id"].trim() : typeof meta3["antigravity.google/root_conversation_id"] === "string" ? meta3["antigravity.google/root_conversation_id"].trim() : "";
+  const conversationId = convFromMeta || fallbackConversationId || void 0;
+  const artifactsDir = typeof meta3["antigravity.google/artifacts_dir"] === "string" && meta3["antigravity.google/artifacts_dir"].trim() ? meta3["antigravity.google/artifacts_dir"].trim() : void 0;
+  return { conversationId, artifactsDir };
+}
+function findGitTopFast(candidatePath) {
+  try {
+    let cur = path2.resolve(candidatePath);
+    if (!fsSync.existsSync(cur)) {
+      cur = path2.dirname(cur);
+      if (!fsSync.existsSync(cur)) return null;
+    } else if (!fsSync.statSync(cur).isDirectory()) {
+      cur = path2.dirname(cur);
+    }
+    const home = path2.resolve(os.homedir());
+    for (let depth = 0; depth < 24; depth++) {
+      if (cur === home || cur === path2.parse(cur).root) break;
+      if (fsSync.existsSync(path2.join(cur, ".git"))) {
+        try {
+          return fsSync.realpathSync(cur);
+        } catch {
+          return cur;
+        }
+      }
+      const parent = path2.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  } catch {
+  }
+  return null;
+}
+function isIgnoredSystemPath(p) {
+  const home = os.homedir();
+  const norm = p.replace(/\\/g, "/");
+  const ignoredPrefixes = [
+    `${home}/.gemini`,
+    `${home}/.agents`,
+    `${home}/.config`,
+    `${home}/.cache`,
+    `${home}/.nvm`,
+    `${home}/Library`,
+    "/tmp/",
+    "/private/tmp/",
+    "/var/",
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/System/",
+    "/Library/",
+    "/Applications/",
+    "/opt/homebrew/"
+  ];
+  return ignoredPrefixes.some((pref) => norm === pref || norm.startsWith(`${pref}/`) || norm.startsWith(pref));
+}
+async function inferWorkspacesFromTranscript(artifactsDir) {
+  const transcriptPath = path2.join(artifactsDir, ".system_generated", "logs", "transcript.jsonl");
+  try {
+    const st = await fs.stat(transcriptPath);
+    if (!st.isFile() || st.size === 0) return { repoPaths: [] };
+    const chunks = [];
+    const fh = await fs.open(transcriptPath, "r");
+    try {
+      const headLen = Math.min(st.size, 64 * 1024);
+      const headBuf = Buffer.alloc(headLen);
+      await fh.read(headBuf, 0, headLen, 0);
+      chunks.push(headBuf.toString("utf8"));
+      const tailStart = Math.max(headLen, st.size - 256 * 1024);
+      const tailLen = st.size - tailStart;
+      if (tailLen > 0) {
+        const tailBuf = Buffer.alloc(tailLen);
+        await fh.read(tailBuf, 0, tailLen, tailStart);
+        chunks.push(tailBuf.toString("utf8"));
+      }
+    } finally {
+      await fh.close();
+    }
+    const lines = chunks.join("\n").split("\n");
+    const home = os.homedir();
+    const pathRegex = /((?:\/Users\/|\/home\/|~\/)[^\s"'`\\<>|;:,)}{[\]]+)/g;
+    const dirToGitTopCache = /* @__PURE__ */ new Map();
+    const topToGroupCache = /* @__PURE__ */ new Map();
+    const groupScores = /* @__PURE__ */ new Map();
+    let order = 0;
+    const recordCandidate = async (rawPath, weight, isWrite) => {
+      if (!rawPath) return;
+      const expanded = rawPath.startsWith("~/") ? path2.join(home, rawPath.slice(2)) : rawPath;
+      if (!path2.isAbsolute(expanded) || isIgnoredSystemPath(expanded)) return;
+      const lookupDir = fsSync.existsSync(expanded) ? fsSync.statSync(expanded).isDirectory() ? expanded : path2.dirname(expanded) : path2.dirname(expanded);
+      let gitTop = dirToGitTopCache.get(lookupDir);
+      if (gitTop === void 0) {
+        gitTop = findGitTopFast(lookupDir);
+        dirToGitTopCache.set(lookupDir, gitTop);
+      }
+      if (!gitTop) return;
+      let groupId = topToGroupCache.get(gitTop);
+      if (groupId === void 0) {
+        groupId = await resolveRepoGroupId(gitTop);
+        topToGroupCache.set(gitTop, groupId);
+      }
+      if (!groupId) return;
+      order++;
+      const cur = groupScores.get(groupId);
+      if (cur) {
+        cur.score += weight;
+        if (isWrite) cur.writeHits += 1;
+        cur.latestWorktree = gitTop;
+        cur.latestOrder = order;
+      } else {
+        groupScores.set(groupId, {
+          score: weight,
+          writeHits: isWrite ? 1 : 0,
+          latestWorktree: gitTop,
+          latestOrder: order
+        });
+      }
+    };
+    const unwrapString = (v) => {
+      if (typeof v !== "string") return "";
+      const trimmed = v.trim();
+      if (trimmed.startsWith('"') && trimmed.endsWith('"') || trimmed.startsWith("'") && trimmed.endsWith("'")) {
+        return trimmed.slice(1, -1);
+      }
+      return trimmed;
+    };
+    for (const line of lines) {
+      if (!line.startsWith("{")) continue;
+      let row;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(row.tool_calls)) continue;
+      for (const tc of row.tool_calls) {
+        const name = tc.name || "";
+        const args = tc.args || {};
+        const isWriteTool = name === "edit_file" || name === "write_file" || name === "replace_file_content" || name === "multi_replace_file_content" || name === "write_to_file" || name === "open_branch_review";
+        const isCmdTool = name === "run_command";
+        const weight = isWriteTool ? 4 : isCmdTool ? 2 : 1;
+        for (const key of [
+          "Path",
+          "AbsolutePath",
+          "TargetFile",
+          "TargetDir",
+          "SearchPath",
+          "DirectoryPath",
+          "repoPath",
+          "Cwd"
+        ]) {
+          const val = unwrapString(args[key]);
+          if (val) await recordCandidate(val, weight, isWriteTool);
+        }
+        if (Array.isArray(args.repoPaths)) {
+          for (const p of args.repoPaths) {
+            const val = unwrapString(p);
+            if (val) await recordCandidate(val, 4, true);
+          }
+        }
+        if (isCmdTool) {
+          const cmd = unwrapString(args.CommandLine);
+          if (cmd) {
+            pathRegex.lastIndex = 0;
+            let m;
+            let count = 0;
+            while ((m = pathRegex.exec(cmd)) !== null && count < 6) {
+              count++;
+              await recordCandidate(m[1], 2, false);
+            }
+          }
+        }
+      }
+    }
+    if (groupScores.size === 0) return { repoPaths: [] };
+    const ranked = Array.from(groupScores.entries()).sort((a, b) => {
+      if (b[1].score !== a[1].score) return b[1].score - a[1].score;
+      return b[1].latestOrder - a[1].latestOrder;
+    });
+    const topScore = ranked[0][1].score;
+    const selectedPaths = [];
+    for (let i = 0; i < ranked.length; i++) {
+      const [, gs] = ranked[i];
+      if (i === 0 || gs.score >= topScore * 0.25 && gs.writeHits >= 2) {
+        selectedPaths.push(gs.latestWorktree);
+      }
+    }
+    return {
+      repoPaths: selectedPaths,
+      preferredWorktree: ranked[0][1].latestWorktree
+    };
+  } catch {
+    return { repoPaths: [] };
+  }
 }
 async function saveState(state) {
   await writeJsonFile(STATE_FILE, state);
@@ -57358,76 +57563,152 @@ async function resolveRepoGroupId(repoPath) {
   const info = await getRepoInfo(repoPath);
   return info ? info.repoGroupId : null;
 }
+async function resolveGitRootsFromPaths(paths) {
+  const home = os.homedir();
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  for (const raw of paths) {
+    if (!raw) continue;
+    const resolved = raw.startsWith("~") ? path2.join(home, raw.slice(1)) : path2.resolve(raw);
+    if (!fsSync.existsSync(resolved)) continue;
+    const top = await isGitRepo(resolved);
+    if (top) {
+      if (!seen.has(top)) {
+        seen.add(top);
+        out.push(top);
+      }
+    } else {
+      try {
+        const entries = await fs.readdir(resolved, { withFileTypes: true });
+        for (const e of entries) {
+          if (e.isDirectory() && !e.name.startsWith(".")) {
+            const child = path2.join(resolved, e.name);
+            if (fsSync.existsSync(path2.join(child, ".git"))) {
+              const childTop = await isGitRepo(child);
+              if (childTop && !seen.has(childTop)) {
+                seen.add(childTop);
+                out.push(childTop);
+              }
+            }
+          }
+        }
+      } catch {
+      }
+    }
+  }
+  return out;
+}
 async function discoverRepos(opts = {}) {
   const home = os.homedir();
   const state = await loadState();
   let stateDirty = false;
-  const projectRoots = await getProjectRootPaths();
-  const projectKey = makeProjectKey(projectRoots);
-  const resolvedScoped = [];
-  const seenScoped = /* @__PURE__ */ new Set();
-  for (const raw of opts.scopedRepoPaths || []) {
-    if (!raw) continue;
-    const resolved = raw.startsWith("~") ? path2.join(home, raw.slice(1)) : path2.resolve(raw);
-    const top = await isGitRepo(resolved);
-    if (top && !seenScoped.has(top)) {
-      seenScoped.add(top);
-      resolvedScoped.push(top);
+  const mcpRoots = await getProjectRootPaths();
+  let hookWorkspacePaths = [];
+  let hookCwdRepo = null;
+  if (opts.conversationId) {
+    const wsStore = await loadWorkspacesStore();
+    const entry = wsStore.byConversation[opts.conversationId];
+    if (entry) {
+      hookWorkspacePaths = (entry.workspacePaths || []).filter((p) => fsSync.existsSync(p));
+      if (hookWorkspacePaths.length === 0 && entry.cwd && fsSync.existsSync(entry.cwd)) {
+        hookCwdRepo = await isGitRepo(entry.cwd);
+      }
     }
   }
+  const explicitRoots = await resolveGitRootsFromPaths(opts.explicitRepoPaths || []);
+  const hookRoots = await resolveGitRootsFromPaths(
+    hookWorkspacePaths.length > 0 ? hookWorkspacePaths : hookCwdRepo ? [hookCwdRepo] : []
+  );
+  const mcpGitRoots = await resolveGitRootsFromPaths(mcpRoots);
+  const uiScopedRoots = opts.resyncWorkspace ? [] : await resolveGitRootsFromPaths(opts.scopedRepoPaths || []);
+  let transcriptRepoPaths = [];
+  let transcriptPreferredWorktree;
+  if (!opts.includeAllSaved && explicitRoots.length === 0 && mcpGitRoots.length === 0 && hookRoots.length === 0 && uiScopedRoots.length === 0 && opts.artifactsDir) {
+    const inferred = await inferWorkspacesFromTranscript(opts.artifactsDir);
+    transcriptRepoPaths = inferred.repoPaths;
+    transcriptPreferredWorktree = inferred.preferredWorktree;
+  }
+  const projectRootsCombined = [];
+  const seenProj = /* @__PURE__ */ new Set();
+  const addUnique = (arr) => {
+    for (const p of arr) {
+      if (!seenProj.has(p)) {
+        seenProj.add(p);
+        projectRootsCombined.push(p);
+      }
+    }
+  };
+  if (mcpGitRoots.length > 0 || hookRoots.length > 0) {
+    addUnique(explicitRoots);
+    addUnique(mcpGitRoots);
+    addUnique(hookRoots);
+  } else if (explicitRoots.length > 0) {
+    addUnique(explicitRoots);
+  } else if (uiScopedRoots.length > 0) {
+    addUnique(uiScopedRoots);
+  } else if (transcriptRepoPaths.length > 0) {
+    addUnique(transcriptRepoPaths);
+  }
+  const scopeKey = makeProjectKey(projectRootsCombined);
   let addedTop = null;
   if (opts.extraPath) {
     const resolved = opts.extraPath.startsWith("~") ? path2.join(home, opts.extraPath.slice(1)) : path2.resolve(opts.extraPath);
     addedTop = await isGitRepo(resolved);
-    if (addedTop && !seenScoped.has(addedTop) && resolvedScoped.length > 0) {
-      seenScoped.add(addedTop);
-      resolvedScoped.push(addedTop);
-    }
   }
-  const pathsToRemember = addedTop ? [addedTop, ...resolvedScoped] : resolvedScoped;
-  if (pathsToRemember.length > 0) {
+  if (addedTop) {
+    if (scopeKey && !opts.includeAllSaved) {
+      if (!state.projectCustomRepos) state.projectCustomRepos = {};
+      const list2 = state.projectCustomRepos[scopeKey] || [];
+      if (!list2.includes(addedTop)) {
+        state.projectCustomRepos[scopeKey] = [addedTop, ...list2].slice(0, 30);
+        stateDirty = true;
+      }
+    }
     const existingGroupIds = /* @__PURE__ */ new Set();
     for (const p of state.customRepos) {
       const gid = await resolveRepoGroupId(p);
       if (gid) existingGroupIds.add(gid);
     }
-    for (const top of pathsToRemember) {
-      const gid = await resolveRepoGroupId(top);
-      if (projectKey) {
-        if (!state.projectCustomRepos) state.projectCustomRepos = {};
-        const list2 = state.projectCustomRepos[projectKey] || [];
-        if (!list2.includes(top)) {
-          state.projectCustomRepos[projectKey] = [top, ...list2].slice(0, 30);
-          stateDirty = true;
-        }
+    const addedGid = await resolveRepoGroupId(addedTop);
+    if (!addedGid || !existingGroupIds.has(addedGid)) {
+      if (!state.customRepos.includes(addedTop)) {
+        state.customRepos.unshift(addedTop);
+        state.customRepos = state.customRepos.slice(0, 30);
+        stateDirty = true;
       }
-      if (!gid || !existingGroupIds.has(gid)) {
-        if (!state.customRepos.includes(top)) {
-          state.customRepos.unshift(top);
-          state.customRepos = state.customRepos.slice(0, 30);
-          if (gid) existingGroupIds.add(gid);
-          stateDirty = true;
-        }
+    }
+  }
+  if (projectRootsCombined.length > 0) {
+    const existingGroupIds = /* @__PURE__ */ new Set();
+    for (const p of state.customRepos) {
+      const gid = await resolveRepoGroupId(p);
+      if (gid) existingGroupIds.add(gid);
+    }
+    for (const top of projectRootsCombined) {
+      const gid = await resolveRepoGroupId(top);
+      if (gid && !existingGroupIds.has(gid)) {
+        state.customRepos.unshift(top);
+        state.customRepos = state.customRepos.slice(0, 30);
+        existingGroupIds.add(gid);
+        stateDirty = true;
       }
     }
   }
   if (stateDirty) {
     await saveState(state);
   }
-  const isScoped = !opts.includeAllSaved && (projectRoots.length > 0 || resolvedScoped.length > 0);
-  const projectSeedPaths = /* @__PURE__ */ new Set([...projectRoots, ...resolvedScoped]);
-  const seedPaths = /* @__PURE__ */ new Set([...projectRoots, ...resolvedScoped]);
+  const isScoped = !opts.includeAllSaved && projectRootsCombined.length > 0;
+  const projectSeedPaths = new Set(projectRootsCombined);
+  const seedPaths = new Set(projectRootsCombined);
   if (addedTop) {
     seedPaths.add(addedTop);
   }
-  if (isScoped) {
-    if (projectKey) {
-      const projCustom = state.projectCustomRepos?.[projectKey] || [];
-      for (const p of projCustom) {
-        if (fsSync.existsSync(p)) seedPaths.add(p);
-      }
+  if (isScoped && scopeKey) {
+    const projCustom = state.projectCustomRepos?.[scopeKey] || [];
+    for (const p of projCustom) {
+      if (fsSync.existsSync(p)) seedPaths.add(p);
     }
-  } else {
+  } else if (!isScoped) {
     for (const p of state.customRepos) {
       if (fsSync.existsSync(p)) seedPaths.add(p);
     }
@@ -57454,10 +57735,13 @@ async function discoverRepos(opts = {}) {
   }
   const infos = (await Promise.all(
     Array.from(allPaths).map(
-      (p) => getRepoInfo(p, isScoped ? projectExpandedPaths.has(p) : void 0)
+      (p) => getRepoInfo(p, isScoped ? projectExpandedPaths.has(p) : false)
     )
   )).filter((x) => x !== null);
-  const preferredRepo = addedTop || (resolvedScoped.length > 0 ? resolvedScoped[0] : void 0) || (projectKey ? state.lastRepoByProject?.[projectKey] : state.lastRepoPath);
+  const inScopeSet = new Set(infos.map((i) => i.path));
+  const convLast = opts.conversationId && state.lastRepoByConversation?.[opts.conversationId] ? state.lastRepoByConversation[opts.conversationId] : void 0;
+  const projLast = scopeKey ? state.lastRepoByProject?.[scopeKey] : void 0;
+  const preferredRepo = (addedTop && inScopeSet.has(addedTop) ? addedTop : void 0) || (explicitRoots[0] && inScopeSet.has(explicitRoots[0]) ? explicitRoots[0] : void 0) || (convLast && inScopeSet.has(convLast) ? convLast : void 0) || (transcriptPreferredWorktree && inScopeSet.has(transcriptPreferredWorktree) ? transcriptPreferredWorktree : void 0) || (projLast && inScopeSet.has(projLast) ? projLast : void 0) || (!isScoped && state.lastRepoPath && inScopeSet.has(state.lastRepoPath) ? state.lastRepoPath : void 0);
   infos.sort((a, b) => {
     if (preferredRepo && a.path === preferredRepo) return -1;
     if (preferredRepo && b.path === preferredRepo) return 1;
@@ -57479,12 +57763,14 @@ async function discoverRepos(opts = {}) {
   }
   return {
     repos: infos,
-    scopedRepoPaths: opts.includeAllSaved ? [] : resolvedScoped,
+    scopedRepoPaths: opts.includeAllSaved ? [] : projectRootsCombined,
+    scopeKey: opts.includeAllSaved ? null : scopeKey,
+    conversationId: opts.conversationId,
     lastWorktreeByGroup: state.lastWorktreeByGroup || {},
     hasMoreSavedRepos
   };
 }
-async function removeRepoGroupFromState(groupId) {
+async function removeRepoGroupFromState(groupId, scopeKey) {
   const state = await loadState();
   const keepIfNotGroup = async (paths) => {
     const kept = [];
@@ -57495,12 +57781,14 @@ async function removeRepoGroupFromState(groupId) {
     }
     return kept;
   };
-  state.customRepos = await keepIfNotGroup(state.customRepos);
-  if (state.projectCustomRepos) {
-    for (const key of Object.keys(state.projectCustomRepos)) {
-      state.projectCustomRepos[key] = await keepIfNotGroup(state.projectCustomRepos[key]);
+  if (scopeKey) {
+    if (state.projectCustomRepos?.[scopeKey]) {
+      state.projectCustomRepos[scopeKey] = await keepIfNotGroup(state.projectCustomRepos[scopeKey]);
     }
+    await saveState(state);
+    return;
   }
+  state.customRepos = await keepIfNotGroup(state.customRepos);
   if (state.lastRepoPath) {
     const gid = await resolveRepoGroupId(state.lastRepoPath);
     if (gid === groupId) state.lastRepoPath = void 0;
@@ -57767,7 +58055,7 @@ async function getBranchCommits(repoPath, baseRef, headRef) {
     return [];
   }
 }
-async function getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha) {
+async function getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha, ctx) {
   const [commits, workingCounts] = await Promise.all([
     getBranchCommits(repoPath, baseRef, headRef),
     getWorkingCounts(repoPath)
@@ -57871,10 +58159,18 @@ async function getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha) {
   const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
   const state = await loadState();
   state.lastRepoPath = repoPath;
-  const projectKey = makeProjectKey(await getProjectRootPaths());
+  const projectKey = ctx?.scopeKey || makeProjectKey(await getProjectRootPaths());
   if (projectKey) {
     if (!state.lastRepoByProject) state.lastRepoByProject = {};
     state.lastRepoByProject[projectKey] = repoPath;
+  }
+  if (ctx?.conversationId) {
+    if (!state.lastRepoByConversation) state.lastRepoByConversation = {};
+    state.lastRepoByConversation[ctx.conversationId] = repoPath;
+    const convEntries = Object.entries(state.lastRepoByConversation);
+    if (convEntries.length > 300) {
+      state.lastRepoByConversation = Object.fromEntries(convEntries.slice(-300));
+    }
   }
   const groupId = await resolveRepoGroupId(repoPath);
   if (groupId) {
@@ -58230,8 +58526,8 @@ function formatDiffScopeLabel(baseRef, headRef, diffMode, commitSha) {
   return `${baseRef}${sep}${headLabel}`;
 }
 function formatCommentsMarkdown(comments, repoPath, baseRef, headRef, diffMode, commitSha) {
-  const open3 = comments.filter((c) => c.status !== "sent");
-  const list2 = open3.length > 0 ? open3 : comments;
+  const open4 = comments.filter((c) => c.status !== "sent");
+  const list2 = open4.length > 0 ? open4 : comments;
   if (list2.length === 0) return "No review comments.";
   const scopeLabel = formatDiffScopeLabel(baseRef, headRef, diffMode, commitSha);
   const lines = [
@@ -58335,11 +58631,16 @@ server.registerTool(
       }
     }
   },
-  async (args) => {
-    const scopedInputs = [args.repoPath, ...args.repoPaths || []].filter(
+  async (args, extra) => {
+    const hostCtx = extractHostContext(extra);
+    const explicitInputs = [args.repoPath, ...args.repoPaths || []].filter(
       (p) => Boolean(p)
     );
-    const discovered = await discoverRepos({ scopedRepoPaths: scopedInputs });
+    const discovered = await discoverRepos({
+      explicitRepoPaths: explicitInputs,
+      conversationId: hostCtx.conversationId,
+      artifactsDir: hostCtx.artifactsDir
+    });
     const repos = discovered.repos;
     let selectedRepo = args.repoPath ? await isGitRepo(args.repoPath) : null;
     if (!selectedRepo && repos.length > 0) {
@@ -58357,6 +58658,8 @@ server.registerTool(
           repos: [],
           selectedRepo: null,
           scopedRepoPaths: discovered.scopedRepoPaths,
+          scopeKey: discovered.scopeKey,
+          conversationId: discovered.conversationId,
           lastWorktreeByGroup: discovered.lastWorktreeByGroup,
           hasMoreSavedRepos: discovered.hasMoreSavedRepos
         }
@@ -58370,7 +58673,10 @@ server.registerTool(
     let summary = null;
     let error62;
     try {
-      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode, commitSha);
+      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode, commitSha, {
+        conversationId: discovered.conversationId,
+        scopeKey: discovered.scopeKey
+      });
     } catch (e) {
       error62 = e instanceof Error ? e.message : String(e);
     }
@@ -58388,6 +58694,8 @@ server.registerTool(
         repos,
         selectedRepo,
         scopedRepoPaths: discovered.scopedRepoPaths,
+        scopeKey: discovered.scopeKey,
+        conversationId: discovered.conversationId,
         lastWorktreeByGroup: savedState.lastWorktreeByGroup || discovered.lastWorktreeByGroup,
         hasMoreSavedRepos: discovered.hasMoreSavedRepos,
         refs,
@@ -58450,16 +58758,28 @@ server.registerTool(
     inputSchema: {
       extraPath: external_exports.string().optional(),
       scopedRepoPaths: external_exports.array(external_exports.string()).optional(),
+      scopeKey: external_exports.string().optional(),
+      conversationId: external_exports.string().optional(),
       includeAllSaved: external_exports.boolean().optional(),
+      resyncWorkspace: external_exports.boolean().optional(),
       removeRepoGroupId: external_exports.string().optional()
     },
     _meta: APP_ONLY_META
   },
-  async ({ extraPath, scopedRepoPaths, includeAllSaved, removeRepoGroupId }) => {
+  async ({
+    extraPath,
+    scopedRepoPaths,
+    scopeKey,
+    conversationId,
+    includeAllSaved,
+    resyncWorkspace,
+    removeRepoGroupId
+  }, extra) => {
+    const hostCtx = extractHostContext(extra, conversationId);
     let customError;
     let addedPath = null;
     if (removeRepoGroupId) {
-      await removeRepoGroupFromState(removeRepoGroupId);
+      await removeRepoGroupFromState(removeRepoGroupId, scopeKey || null);
     }
     if (extraPath) {
       const resolved = extraPath.startsWith("~") ? path2.join(os.homedir(), extraPath.slice(1)) : path2.resolve(extraPath);
@@ -58481,13 +58801,18 @@ server.registerTool(
     const discovered = await discoverRepos({
       extraPath: addedPath || void 0,
       scopedRepoPaths: filteredScoped.length > 0 ? filteredScoped : void 0,
-      includeAllSaved
+      includeAllSaved,
+      resyncWorkspace,
+      conversationId: hostCtx.conversationId,
+      artifactsDir: hostCtx.artifactsDir
     });
     return {
       content: [{ type: "text", text: `Found ${discovered.repos.length} repositories.` }],
       structuredContent: {
         repos: discovered.repos,
         scopedRepoPaths: discovered.scopedRepoPaths,
+        scopeKey: discovered.scopeKey,
+        conversationId: discovered.conversationId,
         lastWorktreeByGroup: discovered.lastWorktreeByGroup,
         hasMoreSavedRepos: discovered.hasMoreSavedRepos,
         addedPath,
@@ -58524,13 +58849,19 @@ server.registerTool(
       baseRef: external_exports.string(),
       headRef: external_exports.string(),
       diffMode: DiffModeSchema,
-      commitSha: external_exports.string().optional()
+      commitSha: external_exports.string().optional(),
+      conversationId: external_exports.string().optional(),
+      scopeKey: external_exports.string().optional()
     },
     _meta: APP_ONLY_META
   },
-  async ({ repoPath, baseRef, headRef, diffMode, commitSha }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha, conversationId, scopeKey }, extra) => {
+    const hostCtx = extractHostContext(extra, conversationId);
     try {
-      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha);
+      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha, {
+        conversationId: hostCtx.conversationId,
+        scopeKey: scopeKey || null
+      });
       const allComments = await loadComments();
       const comments = allComments.filter(
         (c) => matchesCommentScope(c, repoPath, baseRef, headRef, diffMode, summary.commitSha)

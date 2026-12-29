@@ -54,6 +54,19 @@ function getDataDir(): string {
 const DATA_DIR = getDataDir();
 const STATE_FILE = path.join(DATA_DIR, 'state.json');
 const COMMENTS_FILE = path.join(DATA_DIR, 'comments.json');
+const WORKSPACES_FILE = path.join(DATA_DIR, 'workspaces.json');
+
+interface ConversationWorkspaceEntry {
+  workspacePaths: string[];
+  cwd?: string;
+  projectId?: string;
+  updatedAt: string;
+}
+
+interface WorkspacesStore {
+  byConversation: Record<string, ConversationWorkspaceEntry>;
+  byProject: Record<string, { workspacePaths: string[]; updatedAt: string }>;
+}
 
 interface RepoSelection {
   baseRef: string;
@@ -79,6 +92,7 @@ interface WorkingCounts {
 interface PersistedState {
   lastRepoPath?: string;
   lastRepoByProject?: Record<string, string>;
+  lastRepoByConversation?: Record<string, string>;
   lastWorktreeByGroup?: Record<string, string>;
   customRepos: string[];
   projectCustomRepos?: Record<string, string[]>;
@@ -172,6 +186,10 @@ async function loadState(): Promise<PersistedState> {
     lastRepoPath: s.lastRepoPath,
     lastRepoByProject:
       s.lastRepoByProject && typeof s.lastRepoByProject === 'object' ? s.lastRepoByProject : {},
+    lastRepoByConversation:
+      s.lastRepoByConversation && typeof s.lastRepoByConversation === 'object'
+        ? s.lastRepoByConversation
+        : {},
     lastWorktreeByGroup:
       s.lastWorktreeByGroup && typeof s.lastWorktreeByGroup === 'object'
         ? s.lastWorktreeByGroup
@@ -187,6 +205,268 @@ async function loadState(): Promise<PersistedState> {
     sidebarWidth: typeof s.sidebarWidth === 'number' ? s.sidebarWidth : 245,
     autoSync: typeof s.autoSync === 'boolean' ? s.autoSync : true,
   };
+}
+
+async function loadWorkspacesStore(): Promise<WorkspacesStore> {
+  const raw = await readJsonFile<Partial<WorkspacesStore>>(WORKSPACES_FILE, {});
+  return {
+    byConversation:
+      raw.byConversation && typeof raw.byConversation === 'object' ? raw.byConversation : {},
+    byProject: raw.byProject && typeof raw.byProject === 'object' ? raw.byProject : {},
+  };
+}
+
+function extractHostContext(
+  extra?: { _meta?: Record<string, unknown> },
+  fallbackConversationId?: string
+): { conversationId?: string; artifactsDir?: string } {
+  const meta = (extra?._meta || {}) as Record<string, unknown>;
+  const convFromMeta =
+    typeof meta['antigravity.google/conversation_id'] === 'string'
+      ? meta['antigravity.google/conversation_id'].trim()
+      : typeof meta['antigravity.google/root_conversation_id'] === 'string'
+        ? meta['antigravity.google/root_conversation_id'].trim()
+        : '';
+  const conversationId = convFromMeta || fallbackConversationId || undefined;
+  const artifactsDir =
+    typeof meta['antigravity.google/artifacts_dir'] === 'string' &&
+    meta['antigravity.google/artifacts_dir'].trim()
+      ? meta['antigravity.google/artifacts_dir'].trim()
+      : undefined;
+  return { conversationId, artifactsDir };
+}
+
+function findGitTopFast(candidatePath: string): string | null {
+  try {
+    let cur = path.resolve(candidatePath);
+    if (!fsSync.existsSync(cur)) {
+      cur = path.dirname(cur);
+      if (!fsSync.existsSync(cur)) return null;
+    } else if (!fsSync.statSync(cur).isDirectory()) {
+      cur = path.dirname(cur);
+    }
+    const home = path.resolve(os.homedir());
+    for (let depth = 0; depth < 24; depth++) {
+      if (cur === home || cur === path.parse(cur).root) break;
+      if (fsSync.existsSync(path.join(cur, '.git'))) {
+        try {
+          return fsSync.realpathSync(cur);
+        } catch {
+          return cur;
+        }
+      }
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function isIgnoredSystemPath(p: string): boolean {
+  const home = os.homedir();
+  const norm = p.replace(/\\/g, '/');
+  const ignoredPrefixes = [
+    `${home}/.gemini`,
+    `${home}/.agents`,
+    `${home}/.config`,
+    `${home}/.cache`,
+    `${home}/.nvm`,
+    `${home}/Library`,
+    '/tmp/',
+    '/private/tmp/',
+    '/var/',
+    '/usr/',
+    '/bin/',
+    '/sbin/',
+    '/System/',
+    '/Library/',
+    '/Applications/',
+    '/opt/homebrew/',
+  ];
+  return ignoredPrefixes.some((pref) => norm === pref || norm.startsWith(`${pref}/`) || norm.startsWith(pref));
+}
+
+async function inferWorkspacesFromTranscript(
+  artifactsDir: string
+): Promise<{ repoPaths: string[]; preferredWorktree?: string }> {
+  const transcriptPath = path.join(artifactsDir, '.system_generated', 'logs', 'transcript.jsonl');
+  try {
+    const st = await fs.stat(transcriptPath);
+    if (!st.isFile() || st.size === 0) return { repoPaths: [] };
+
+    const chunks: string[] = [];
+    const fh = await fs.open(transcriptPath, 'r');
+    try {
+      const headLen = Math.min(st.size, 64 * 1024);
+      const headBuf = Buffer.alloc(headLen);
+      await fh.read(headBuf, 0, headLen, 0);
+      chunks.push(headBuf.toString('utf8'));
+
+      const tailStart = Math.max(headLen, st.size - 256 * 1024);
+      const tailLen = st.size - tailStart;
+      if (tailLen > 0) {
+        const tailBuf = Buffer.alloc(tailLen);
+        await fh.read(tailBuf, 0, tailLen, tailStart);
+        chunks.push(tailBuf.toString('utf8'));
+      }
+    } finally {
+      await fh.close();
+    }
+
+    const lines = chunks.join('\n').split('\n');
+    const home = os.homedir();
+    const pathRegex = /((?:\/Users\/|\/home\/|~\/)[^\s"'`\\<>|;:,)}{[\]]+)/g;
+
+    const dirToGitTopCache = new Map<string, string | null>();
+    const topToGroupCache = new Map<string, string | null>();
+
+    interface GroupScore {
+      score: number;
+      writeHits: number;
+      latestWorktree: string;
+      latestOrder: number;
+    }
+    const groupScores = new Map<string, GroupScore>();
+    let order = 0;
+
+    const recordCandidate = async (rawPath: string, weight: number, isWrite: boolean) => {
+      if (!rawPath) return;
+      const expanded = rawPath.startsWith('~/')
+        ? path.join(home, rawPath.slice(2))
+        : rawPath;
+      if (!path.isAbsolute(expanded) || isIgnoredSystemPath(expanded)) return;
+
+      const lookupDir = fsSync.existsSync(expanded)
+        ? fsSync.statSync(expanded).isDirectory()
+          ? expanded
+          : path.dirname(expanded)
+        : path.dirname(expanded);
+
+      let gitTop = dirToGitTopCache.get(lookupDir);
+      if (gitTop === undefined) {
+        gitTop = findGitTopFast(lookupDir);
+        dirToGitTopCache.set(lookupDir, gitTop);
+      }
+      if (!gitTop) return;
+
+      let groupId = topToGroupCache.get(gitTop);
+      if (groupId === undefined) {
+        groupId = await resolveRepoGroupId(gitTop);
+        topToGroupCache.set(gitTop, groupId);
+      }
+      if (!groupId) return;
+
+      order++;
+      const cur = groupScores.get(groupId);
+      if (cur) {
+        cur.score += weight;
+        if (isWrite) cur.writeHits += 1;
+        cur.latestWorktree = gitTop;
+        cur.latestOrder = order;
+      } else {
+        groupScores.set(groupId, {
+          score: weight,
+          writeHits: isWrite ? 1 : 0,
+          latestWorktree: gitTop,
+          latestOrder: order,
+        });
+      }
+    };
+
+    const unwrapString = (v: unknown): string => {
+      if (typeof v !== 'string') return '';
+      const trimmed = v.trim();
+      if (
+        (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+        (trimmed.startsWith("'") && trimmed.endsWith("'"))
+      ) {
+        return trimmed.slice(1, -1);
+      }
+      return trimmed;
+    };
+
+    for (const line of lines) {
+      if (!line.startsWith('{')) continue;
+      let row: { tool_calls?: Array<{ name?: string; args?: Record<string, unknown> }> };
+      try {
+        row = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(row.tool_calls)) continue;
+      for (const tc of row.tool_calls) {
+        const name = tc.name || '';
+        const args = tc.args || {};
+        const isWriteTool =
+          name === 'edit_file' ||
+          name === 'write_file' ||
+          name === 'replace_file_content' ||
+          name === 'multi_replace_file_content' ||
+          name === 'write_to_file' ||
+          name === 'open_branch_review';
+        const isCmdTool = name === 'run_command';
+        const weight = isWriteTool ? 4 : isCmdTool ? 2 : 1;
+
+        for (const key of [
+          'Path',
+          'AbsolutePath',
+          'TargetFile',
+          'TargetDir',
+          'SearchPath',
+          'DirectoryPath',
+          'repoPath',
+          'Cwd',
+        ]) {
+          const val = unwrapString(args[key]);
+          if (val) await recordCandidate(val, weight, isWriteTool);
+        }
+        if (Array.isArray(args.repoPaths)) {
+          for (const p of args.repoPaths) {
+            const val = unwrapString(p);
+            if (val) await recordCandidate(val, 4, true);
+          }
+        }
+        if (isCmdTool) {
+          const cmd = unwrapString(args.CommandLine);
+          if (cmd) {
+            pathRegex.lastIndex = 0;
+            let m: RegExpExecArray | null;
+            let count = 0;
+            while ((m = pathRegex.exec(cmd)) !== null && count < 6) {
+              count++;
+              await recordCandidate(m[1], 2, false);
+            }
+          }
+        }
+      }
+    }
+
+    if (groupScores.size === 0) return { repoPaths: [] };
+
+    const ranked = Array.from(groupScores.entries()).sort((a, b) => {
+      if (b[1].score !== a[1].score) return b[1].score - a[1].score;
+      return b[1].latestOrder - a[1].latestOrder;
+    });
+
+    const topScore = ranked[0][1].score;
+    const selectedPaths: string[] = [];
+    for (let i = 0; i < ranked.length; i++) {
+      const [, gs] = ranked[i];
+      if (i === 0 || (gs.score >= topScore * 0.25 && gs.writeHits >= 2)) {
+        selectedPaths.push(gs.latestWorktree);
+      }
+    }
+
+    return {
+      repoPaths: selectedPaths,
+      preferredWorktree: ranked[0][1].latestWorktree,
+    };
+  } catch {
+    return { repoPaths: [] };
+  }
 }
 
 async function saveState(state: PersistedState): Promise<void> {
@@ -434,13 +714,19 @@ async function getRepoInfo(repoPath: string, isProjectRepo?: boolean): Promise<R
 
 interface DiscoverReposOptions {
   extraPath?: string;
+  explicitRepoPaths?: string[];
   scopedRepoPaths?: string[];
   includeAllSaved?: boolean;
+  conversationId?: string;
+  artifactsDir?: string;
+  resyncWorkspace?: boolean;
 }
 
 interface DiscoverReposResult {
   repos: RepoInfo[];
   scopedRepoPaths: string[];
+  scopeKey: string | null;
+  conversationId?: string;
   lastWorktreeByGroup: Record<string, string>;
   hasMoreSavedRepos: boolean;
 }
@@ -450,27 +736,118 @@ async function resolveRepoGroupId(repoPath: string): Promise<string | null> {
   return info ? info.repoGroupId : null;
 }
 
+async function resolveGitRootsFromPaths(paths: string[]): Promise<string[]> {
+  const home = os.homedir();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    if (!raw) continue;
+    const resolved = raw.startsWith('~') ? path.join(home, raw.slice(1)) : path.resolve(raw);
+    if (!fsSync.existsSync(resolved)) continue;
+    const top = await isGitRepo(resolved);
+    if (top) {
+      if (!seen.has(top)) {
+        seen.add(top);
+        out.push(top);
+      }
+    } else {
+      // Wrapper directory containing git repos at depth 1 (matches expandWorktreesForRepo)
+      try {
+        const entries = await fs.readdir(resolved, { withFileTypes: true });
+        for (const e of entries) {
+          if (e.isDirectory() && !e.name.startsWith('.')) {
+            const child = path.join(resolved, e.name);
+            if (fsSync.existsSync(path.join(child, '.git'))) {
+              const childTop = await isGitRepo(child);
+              if (childTop && !seen.has(childTop)) {
+                seen.add(childTop);
+                out.push(childTop);
+              }
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return out;
+}
+
 async function discoverRepos(opts: DiscoverReposOptions = {}): Promise<DiscoverReposResult> {
   const home = os.homedir();
   const state = await loadState();
   let stateDirty = false;
 
-  // 1. Active Project folders reported by host via MCP roots/list
-  const projectRoots = await getProjectRootPaths();
-  const projectKey = makeProjectKey(projectRoots);
+  // 1. Authoritative project folders from MCP roots/list (hosts that support MCP roots)
+  const mcpRoots = await getProjectRootPaths();
 
-  // 2. Explicit session-scoped repos (from open_branch_review args or UI scoped refresh)
-  const resolvedScoped: string[] = [];
-  const seenScoped = new Set<string>();
-  for (const raw of opts.scopedRepoPaths || []) {
-    if (!raw) continue;
-    const resolved = raw.startsWith('~') ? path.join(home, raw.slice(1)) : path.resolve(raw);
-    const top = await isGitRepo(resolved);
-    if (top && !seenScoped.has(top)) {
-      seenScoped.add(top);
-      resolvedScoped.push(top);
+  // 2. Authoritative project folders recorded by plugin hooks.json for this conversation
+  let hookWorkspacePaths: string[] = [];
+  let hookCwdRepo: string | null = null;
+  if (opts.conversationId) {
+    const wsStore = await loadWorkspacesStore();
+    const entry = wsStore.byConversation[opts.conversationId];
+    if (entry) {
+      hookWorkspacePaths = (entry.workspacePaths || []).filter((p) => fsSync.existsSync(p));
+      if (hookWorkspacePaths.length === 0 && entry.cwd && fsSync.existsSync(entry.cwd)) {
+        hookCwdRepo = await isGitRepo(entry.cwd);
+      }
     }
   }
+
+  // 3. Explicit args from open_branch_review(repoPath, repoPaths)
+  const explicitRoots = await resolveGitRootsFromPaths(opts.explicitRepoPaths || []);
+  const hookRoots = await resolveGitRootsFromPaths(
+    hookWorkspacePaths.length > 0 ? hookWorkspacePaths : hookCwdRepo ? [hookCwdRepo] : []
+  );
+  const mcpGitRoots = await resolveGitRootsFromPaths(mcpRoots);
+  const uiScopedRoots = opts.resyncWorkspace
+    ? []
+    : await resolveGitRootsFromPaths(opts.scopedRepoPaths || []);
+
+  // 4. Transcript fallback ONLY for older/idle conversations not yet recorded by hooks.json
+  let transcriptRepoPaths: string[] = [];
+  let transcriptPreferredWorktree: string | undefined;
+  if (
+    !opts.includeAllSaved &&
+    explicitRoots.length === 0 &&
+    mcpGitRoots.length === 0 &&
+    hookRoots.length === 0 &&
+    uiScopedRoots.length === 0 &&
+    opts.artifactsDir
+  ) {
+    const inferred = await inferWorkspacesFromTranscript(opts.artifactsDir);
+    transcriptRepoPaths = inferred.repoPaths;
+    transcriptPreferredWorktree = inferred.preferredWorktree;
+  }
+
+  // Combine authoritative project/session roots in priority order:
+  // If hooks.json or MCP roots gave us the project's Folders, ALWAYS include them alongside any explicit repoPath.
+  const projectRootsCombined: string[] = [];
+  const seenProj = new Set<string>();
+  const addUnique = (arr: string[]) => {
+    for (const p of arr) {
+      if (!seenProj.has(p)) {
+        seenProj.add(p);
+        projectRootsCombined.push(p);
+      }
+    }
+  };
+
+  if (mcpGitRoots.length > 0 || hookRoots.length > 0) {
+    addUnique(explicitRoots);
+    addUnique(mcpGitRoots);
+    addUnique(hookRoots);
+  } else if (explicitRoots.length > 0) {
+    addUnique(explicitRoots);
+  } else if (uiScopedRoots.length > 0) {
+    addUnique(uiScopedRoots);
+  } else if (transcriptRepoPaths.length > 0) {
+    addUnique(transcriptRepoPaths);
+  }
+
+  const scopeKey = makeProjectKey(projectRootsCombined);
 
   // Resolve explicit extraPath (from UI "+" button)
   let addedTop: string | null = null;
@@ -479,38 +856,47 @@ async function discoverRepos(opts: DiscoverReposOptions = {}): Promise<DiscoverR
       ? path.join(home, opts.extraPath.slice(1))
       : path.resolve(opts.extraPath);
     addedTop = await isGitRepo(resolved);
-    if (addedTop && !seenScoped.has(addedTop) && resolvedScoped.length > 0) {
-      seenScoped.add(addedTop);
-      resolvedScoped.push(addedTop);
-    }
   }
 
-  // Persist explicitly opened/added paths into saved customRepos (deduped by repoGroupId)
-  // so standalone "+" tab launches still remember them, without polluting scoped launches.
-  const pathsToRemember = addedTop ? [addedTop, ...resolvedScoped] : resolvedScoped;
-  if (pathsToRemember.length > 0) {
+  // Persist manually added "+" paths strictly to the current project scope (or global only if unscoped)
+  if (addedTop) {
+    if (scopeKey && !opts.includeAllSaved) {
+      if (!state.projectCustomRepos) state.projectCustomRepos = {};
+      const list = state.projectCustomRepos[scopeKey] || [];
+      if (!list.includes(addedTop)) {
+        state.projectCustomRepos[scopeKey] = [addedTop, ...list].slice(0, 30);
+        stateDirty = true;
+      }
+    }
     const existingGroupIds = new Set<string>();
     for (const p of state.customRepos) {
       const gid = await resolveRepoGroupId(p);
       if (gid) existingGroupIds.add(gid);
     }
-    for (const top of pathsToRemember) {
-      const gid = await resolveRepoGroupId(top);
-      if (projectKey) {
-        if (!state.projectCustomRepos) state.projectCustomRepos = {};
-        const list = state.projectCustomRepos[projectKey] || [];
-        if (!list.includes(top)) {
-          state.projectCustomRepos[projectKey] = [top, ...list].slice(0, 30);
-          stateDirty = true;
-        }
+    const addedGid = await resolveRepoGroupId(addedTop);
+    if (!addedGid || !existingGroupIds.has(addedGid)) {
+      if (!state.customRepos.includes(addedTop)) {
+        state.customRepos.unshift(addedTop);
+        state.customRepos = state.customRepos.slice(0, 30);
+        stateDirty = true;
       }
-      if (!gid || !existingGroupIds.has(gid)) {
-        if (!state.customRepos.includes(top)) {
-          state.customRepos.unshift(top);
-          state.customRepos = state.customRepos.slice(0, 30);
-          if (gid) existingGroupIds.add(gid);
-          stateDirty = true;
-        }
+    }
+  }
+
+  // Also keep global saved history aware of visited repos (for standalone unscoped chats only)
+  if (projectRootsCombined.length > 0) {
+    const existingGroupIds = new Set<string>();
+    for (const p of state.customRepos) {
+      const gid = await resolveRepoGroupId(p);
+      if (gid) existingGroupIds.add(gid);
+    }
+    for (const top of projectRootsCombined) {
+      const gid = await resolveRepoGroupId(top);
+      if (gid && !existingGroupIds.has(gid)) {
+        state.customRepos.unshift(top);
+        state.customRepos = state.customRepos.slice(0, 30);
+        existingGroupIds.add(gid);
+        stateDirty = true;
       }
     }
   }
@@ -519,25 +905,22 @@ async function discoverRepos(opts: DiscoverReposOptions = {}): Promise<DiscoverR
     await saveState(state);
   }
 
-  const isScoped = !opts.includeAllSaved && (projectRoots.length > 0 || resolvedScoped.length > 0);
-  const projectSeedPaths = new Set<string>([...projectRoots, ...resolvedScoped]);
-  const seedPaths = new Set<string>([...projectRoots, ...resolvedScoped]);
+  const isScoped = !opts.includeAllSaved && projectRootsCombined.length > 0;
+  const projectSeedPaths = new Set<string>(projectRootsCombined);
+  const seedPaths = new Set<string>(projectRootsCombined);
 
   if (addedTop) {
     seedPaths.add(addedTop);
   }
 
-  if (isScoped) {
-    // Scoped mode: ONLY include active project/session repos (+ project-specific custom repos).
-    // Never pull unrelated repositories from global customRepos or lastRepoPath.
-    if (projectKey) {
-      const projCustom = state.projectCustomRepos?.[projectKey] || [];
-      for (const p of projCustom) {
-        if (fsSync.existsSync(p)) seedPaths.add(p);
-      }
+  if (isScoped && scopeKey) {
+    // Scoped mode: ONLY active project/conversation repos + custom paths added inside THIS project
+    const projCustom = state.projectCustomRepos?.[scopeKey] || [];
+    for (const p of projCustom) {
+      if (fsSync.existsSync(p)) seedPaths.add(p);
     }
-  } else {
-    // Unscoped mode (e.g., "+" tab with no project roots, or user clicked "Show all saved repos")
+  } else if (!isScoped) {
+    // Unscoped mode (e.g., standalone chat not in a project, or user clicked "Show all saved")
     for (const p of state.customRepos) {
       if (fsSync.existsSync(p)) seedPaths.add(p);
     }
@@ -546,7 +929,7 @@ async function discoverRepos(opts: DiscoverReposOptions = {}): Promise<DiscoverR
     }
   }
 
-  // Expand `git worktree list` ONLY for the active seed repos
+  // Expand `git worktree list` ONLY for the scoped seed repos
   const projectExpandedPaths = new Set<string>();
   if (projectSeedPaths.size > 0) {
     const projLists = await Promise.all(
@@ -569,15 +952,29 @@ async function discoverRepos(opts: DiscoverReposOptions = {}): Promise<DiscoverR
   const infos = (
     await Promise.all(
       Array.from(allPaths).map((p) =>
-        getRepoInfo(p, isScoped ? projectExpandedPaths.has(p) : undefined)
+        getRepoInfo(p, isScoped ? projectExpandedPaths.has(p) : false)
       )
     )
   ).filter((x): x is RepoInfo => x !== null);
 
+  const inScopeSet = new Set(infos.map((i) => i.path));
+  const convLast =
+    opts.conversationId && state.lastRepoByConversation?.[opts.conversationId]
+      ? state.lastRepoByConversation[opts.conversationId]
+      : undefined;
+  const projLast = scopeKey ? state.lastRepoByProject?.[scopeKey] : undefined;
+
   const preferredRepo =
-    addedTop ||
-    (resolvedScoped.length > 0 ? resolvedScoped[0] : undefined) ||
-    (projectKey ? state.lastRepoByProject?.[projectKey] : state.lastRepoPath);
+    (addedTop && inScopeSet.has(addedTop) ? addedTop : undefined) ||
+    (explicitRoots[0] && inScopeSet.has(explicitRoots[0]) ? explicitRoots[0] : undefined) ||
+    (convLast && inScopeSet.has(convLast) ? convLast : undefined) ||
+    (transcriptPreferredWorktree && inScopeSet.has(transcriptPreferredWorktree)
+      ? transcriptPreferredWorktree
+      : undefined) ||
+    (projLast && inScopeSet.has(projLast) ? projLast : undefined) ||
+    (!isScoped && state.lastRepoPath && inScopeSet.has(state.lastRepoPath)
+      ? state.lastRepoPath
+      : undefined);
 
   infos.sort((a, b) => {
     if (preferredRepo && a.path === preferredRepo) return -1;
@@ -603,13 +1000,15 @@ async function discoverRepos(opts: DiscoverReposOptions = {}): Promise<DiscoverR
 
   return {
     repos: infos,
-    scopedRepoPaths: opts.includeAllSaved ? [] : resolvedScoped,
+    scopedRepoPaths: opts.includeAllSaved ? [] : projectRootsCombined,
+    scopeKey: opts.includeAllSaved ? null : scopeKey,
+    conversationId: opts.conversationId,
     lastWorktreeByGroup: state.lastWorktreeByGroup || {},
     hasMoreSavedRepos,
   };
 }
 
-async function removeRepoGroupFromState(groupId: string): Promise<void> {
+async function removeRepoGroupFromState(groupId: string, scopeKey?: string | null): Promise<void> {
   const state = await loadState();
   const keepIfNotGroup = async (paths: string[]) => {
     const kept: string[] = [];
@@ -621,12 +1020,17 @@ async function removeRepoGroupFromState(groupId: string): Promise<void> {
     return kept;
   };
 
-  state.customRepos = await keepIfNotGroup(state.customRepos);
-  if (state.projectCustomRepos) {
-    for (const key of Object.keys(state.projectCustomRepos)) {
-      state.projectCustomRepos[key] = await keepIfNotGroup(state.projectCustomRepos[key]);
+  if (scopeKey) {
+    // Scoped removal: ONLY remove manually added custom repos for THIS project, never touch other projects!
+    if (state.projectCustomRepos?.[scopeKey]) {
+      state.projectCustomRepos[scopeKey] = await keepIfNotGroup(state.projectCustomRepos[scopeKey]);
     }
+    await saveState(state);
+    return;
   }
+
+  // Unscoped removal (standalone chat / "Show all saved" view)
+  state.customRepos = await keepIfNotGroup(state.customRepos);
   if (state.lastRepoPath) {
     const gid = await resolveRepoGroupId(state.lastRepoPath);
     if (gid === groupId) state.lastRepoPath = undefined;
@@ -993,7 +1397,8 @@ async function getDiffSummary(
   baseRef: string,
   headRef: string,
   diffMode: DiffMode,
-  commitSha?: string
+  commitSha?: string,
+  ctx?: { conversationId?: string; scopeKey?: string | null }
 ) {
   const [commits, workingCounts] = await Promise.all([
     getBranchCommits(repoPath, baseRef, headRef),
@@ -1114,13 +1519,21 @@ async function getDiffSummary(
   const totalAdditions = files.reduce((s, f) => s + f.additions, 0);
   const totalDeletions = files.reduce((s, f) => s + f.deletions, 0);
 
-  // Save last selection (per-project, per-repo-group worktree, and global fallback)
+  // Save last selection (per-conversation, per-project, per-repo-group worktree, and global fallback)
   const state = await loadState();
   state.lastRepoPath = repoPath;
-  const projectKey = makeProjectKey(await getProjectRootPaths());
+  const projectKey = ctx?.scopeKey || makeProjectKey(await getProjectRootPaths());
   if (projectKey) {
     if (!state.lastRepoByProject) state.lastRepoByProject = {};
     state.lastRepoByProject[projectKey] = repoPath;
+  }
+  if (ctx?.conversationId) {
+    if (!state.lastRepoByConversation) state.lastRepoByConversation = {};
+    state.lastRepoByConversation[ctx.conversationId] = repoPath;
+    const convEntries = Object.entries(state.lastRepoByConversation);
+    if (convEntries.length > 300) {
+      state.lastRepoByConversation = Object.fromEntries(convEntries.slice(-300));
+    }
   }
   const groupId = await resolveRepoGroupId(repoPath);
   if (groupId) {
@@ -1708,11 +2121,16 @@ server.registerTool(
       },
     },
   },
-  async (args) => {
-    const scopedInputs = [args.repoPath, ...(args.repoPaths || [])].filter(
+  async (args, extra) => {
+    const hostCtx = extractHostContext(extra as { _meta?: Record<string, unknown> });
+    const explicitInputs = [args.repoPath, ...(args.repoPaths || [])].filter(
       (p): p is string => Boolean(p)
     );
-    const discovered = await discoverRepos({ scopedRepoPaths: scopedInputs });
+    const discovered = await discoverRepos({
+      explicitRepoPaths: explicitInputs,
+      conversationId: hostCtx.conversationId,
+      artifactsDir: hostCtx.artifactsDir,
+    });
     const repos = discovered.repos;
     let selectedRepo = args.repoPath ? await isGitRepo(args.repoPath) : null;
     if (!selectedRepo && repos.length > 0) {
@@ -1731,6 +2149,8 @@ server.registerTool(
           repos: [],
           selectedRepo: null,
           scopedRepoPaths: discovered.scopedRepoPaths,
+          scopeKey: discovered.scopeKey,
+          conversationId: discovered.conversationId,
           lastWorktreeByGroup: discovered.lastWorktreeByGroup,
           hasMoreSavedRepos: discovered.hasMoreSavedRepos,
         },
@@ -1747,7 +2167,10 @@ server.registerTool(
     let summary = null;
     let error: string | undefined;
     try {
-      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode, commitSha);
+      summary = await getDiffSummary(selectedRepo, baseRef, headRef, diffMode, commitSha, {
+        conversationId: discovered.conversationId,
+        scopeKey: discovered.scopeKey,
+      });
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }
@@ -1770,6 +2193,8 @@ server.registerTool(
         repos,
         selectedRepo,
         scopedRepoPaths: discovered.scopedRepoPaths,
+        scopeKey: discovered.scopeKey,
+        conversationId: discovered.conversationId,
         lastWorktreeByGroup: savedState.lastWorktreeByGroup || discovered.lastWorktreeByGroup,
         hasMoreSavedRepos: discovered.hasMoreSavedRepos,
         refs,
@@ -1841,16 +2266,31 @@ server.registerTool(
     inputSchema: {
       extraPath: z.string().optional(),
       scopedRepoPaths: z.array(z.string()).optional(),
+      scopeKey: z.string().optional(),
+      conversationId: z.string().optional(),
       includeAllSaved: z.boolean().optional(),
+      resyncWorkspace: z.boolean().optional(),
       removeRepoGroupId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ extraPath, scopedRepoPaths, includeAllSaved, removeRepoGroupId }) => {
+  async (
+    {
+      extraPath,
+      scopedRepoPaths,
+      scopeKey,
+      conversationId,
+      includeAllSaved,
+      resyncWorkspace,
+      removeRepoGroupId,
+    },
+    extra
+  ) => {
+    const hostCtx = extractHostContext(extra as { _meta?: Record<string, unknown> }, conversationId);
     let customError: string | undefined;
     let addedPath: string | null = null;
     if (removeRepoGroupId) {
-      await removeRepoGroupFromState(removeRepoGroupId);
+      await removeRepoGroupFromState(removeRepoGroupId, scopeKey || null);
     }
     if (extraPath) {
       const resolved = extraPath.startsWith('~')
@@ -1875,12 +2315,17 @@ server.registerTool(
       extraPath: addedPath || undefined,
       scopedRepoPaths: filteredScoped.length > 0 ? filteredScoped : undefined,
       includeAllSaved,
+      resyncWorkspace,
+      conversationId: hostCtx.conversationId,
+      artifactsDir: hostCtx.artifactsDir,
     });
     return {
       content: [{ type: 'text', text: `Found ${discovered.repos.length} repositories.` }],
       structuredContent: {
         repos: discovered.repos,
         scopedRepoPaths: discovered.scopedRepoPaths,
+        scopeKey: discovered.scopeKey,
+        conversationId: discovered.conversationId,
         lastWorktreeByGroup: discovered.lastWorktreeByGroup,
         hasMoreSavedRepos: discovered.hasMoreSavedRepos,
         addedPath,
@@ -1920,12 +2365,18 @@ server.registerTool(
       headRef: z.string(),
       diffMode: DiffModeSchema,
       commitSha: z.string().optional(),
+      conversationId: z.string().optional(),
+      scopeKey: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ repoPath, baseRef, headRef, diffMode, commitSha }) => {
+  async ({ repoPath, baseRef, headRef, diffMode, commitSha, conversationId, scopeKey }, extra) => {
+    const hostCtx = extractHostContext(extra as { _meta?: Record<string, unknown> }, conversationId);
     try {
-      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha);
+      const summary = await getDiffSummary(repoPath, baseRef, headRef, diffMode, commitSha, {
+        conversationId: hostCtx.conversationId,
+        scopeKey: scopeKey || null,
+      });
       const allComments = await loadComments();
       const comments = allComments.filter((c) =>
         matchesCommentScope(c, repoPath, baseRef, headRef, diffMode, summary.commitSha)

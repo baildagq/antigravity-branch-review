@@ -11,6 +11,8 @@ const target = path.join(os.homedir(), '.gemini', 'config', 'plugins', 'branch-r
 const ITEMS = [
   'plugin.json',
   'mcp_config.json',
+  'hooks.json',
+  'hooks',
   'README.md',
   'LICENSE',
   'assets',

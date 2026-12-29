@@ -200,6 +200,8 @@ interface SearchMatch {
 const state = {
   repos: [] as RepoInfo[],
   scopedRepoPaths: [] as string[],
+  scopeKey: '' as string,
+  conversationId: '' as string,
   lastWorktreeByGroup: {} as Record<string, string>,
   hasMoreSavedRepos: false,
   selectedRepo: '' as string,
@@ -479,6 +481,10 @@ async function applyInitialPayload(payload: Record<string, unknown>) {
   state.scopedRepoPaths = Array.isArray(payload.scopedRepoPaths)
     ? (payload.scopedRepoPaths as string[])
     : [];
+  state.scopeKey = typeof payload.scopeKey === 'string' ? payload.scopeKey : '';
+  if (typeof payload.conversationId === 'string' && payload.conversationId) {
+    state.conversationId = payload.conversationId;
+  }
   if (payload.lastWorktreeByGroup && typeof payload.lastWorktreeByGroup === 'object') {
     state.lastWorktreeByGroup = {
       ...(payload.lastWorktreeByGroup as Record<string, string>),
@@ -594,6 +600,8 @@ async function refreshDiff() {
         headRef: state.headRef,
         diffMode: state.diffMode,
         commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+        conversationId: state.conversationId || undefined,
+        scopeKey: state.scopeKey || undefined,
       }
     );
     state.summary = res.summary;
@@ -646,6 +654,8 @@ async function silentRefreshDiff(newFingerprint: string) {
         headRef: state.headRef,
         diffMode: state.diffMode,
         commitSha: state.diffMode === 'commit' ? state.commitSha || undefined : undefined,
+        conversationId: state.conversationId || undefined,
+        scopeKey: state.scopeKey || undefined,
       }
     );
 
@@ -2024,10 +2034,11 @@ function renderRepoPopoverHtml(groups: RepoGroup[], activeGroupId: string): stri
       )
     : groups;
 
-  const canRemove = groups.length > 1 || state.scopedRepoPaths.length === 0;
   const rows = filtered
     .map((g) => {
       const active = g.groupId === activeGroupId ? 'active' : '';
+      const isProjectGroup = g.items.some((r) => r.isProjectRepo === true);
+      const canRemoveRow = !isProjectGroup;
       const rememberedPath = state.lastWorktreeByGroup[g.groupId];
       const preview =
         g.items.find((r) => r.path === state.selectedRepo) ||
@@ -2055,7 +2066,7 @@ function renderRepoPopoverHtml(groups: RepoGroup[], activeGroupId: string): stri
           <div class="repo-option-actions">
             ${active ? '<span class="ref-option-meta">✓</span>' : ''}
             ${
-              canRemove
+              canRemoveRow
                 ? `<button class="repo-remove-btn" data-remove-repo-group="${esc(g.groupId)}" title="${
                     state.isZh ? '从列表中移除该仓库' : 'Remove repository from list'
                   }">×</button>`
@@ -2400,14 +2411,20 @@ function renderHeader() {
         const res = await callTool<{
           repos: RepoInfo[];
           scopedRepoPaths?: string[];
+          scopeKey?: string | null;
+          conversationId?: string;
           lastWorktreeByGroup?: Record<string, string>;
           hasMoreSavedRepos?: boolean;
         }>('app_list_repos', {
           removeRepoGroupId: gid,
           scopedRepoPaths: state.scopedRepoPaths.length > 0 ? state.scopedRepoPaths : undefined,
+          scopeKey: state.scopeKey || undefined,
+          conversationId: state.conversationId || undefined,
         });
         state.repos = res.repos || [];
         state.scopedRepoPaths = res.scopedRepoPaths || [];
+        state.scopeKey = typeof res.scopeKey === 'string' ? res.scopeKey : '';
+        if (res.conversationId) state.conversationId = res.conversationId;
         if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
         state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
         if (!state.repos.some((r) => r.path === state.selectedRepo)) {
@@ -2440,11 +2457,18 @@ function renderHeader() {
       const res = await callTool<{
         repos: RepoInfo[];
         scopedRepoPaths?: string[];
+        scopeKey?: string | null;
+        conversationId?: string;
         lastWorktreeByGroup?: Record<string, string>;
         hasMoreSavedRepos?: boolean;
-      }>('app_list_repos', { includeAllSaved: true });
+      }>('app_list_repos', {
+        includeAllSaved: true,
+        conversationId: state.conversationId || undefined,
+      });
       state.repos = res.repos || [];
       state.scopedRepoPaths = [];
+      state.scopeKey = '';
+      if (res.conversationId) state.conversationId = res.conversationId;
       if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
       state.hasMoreSavedRepos = false;
       renderHeader();
@@ -2515,6 +2539,8 @@ function renderHeader() {
       const res = await callTool<{
         repos: RepoInfo[];
         scopedRepoPaths?: string[];
+        scopeKey?: string | null;
+        conversationId?: string;
         lastWorktreeByGroup?: Record<string, string>;
         hasMoreSavedRepos?: boolean;
         addedPath?: string;
@@ -2522,6 +2548,8 @@ function renderHeader() {
       }>('app_list_repos', {
         extraPath: raw,
         scopedRepoPaths: state.scopedRepoPaths.length > 0 ? state.scopedRepoPaths : undefined,
+        scopeKey: state.scopeKey || undefined,
+        conversationId: state.conversationId || undefined,
       });
       if (res.error) {
         state.error = res.error;
@@ -2530,6 +2558,8 @@ function renderHeader() {
       }
       state.repos = res.repos;
       if (Array.isArray(res.scopedRepoPaths)) state.scopedRepoPaths = res.scopedRepoPaths;
+      if (typeof res.scopeKey === 'string') state.scopeKey = res.scopeKey;
+      if (res.conversationId) state.conversationId = res.conversationId;
       if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
       state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
       state.customPathOpen = false;
@@ -2554,14 +2584,19 @@ function renderHeader() {
       const res = await callTool<{
         repos: RepoInfo[];
         scopedRepoPaths?: string[];
+        scopeKey?: string | null;
+        conversationId?: string;
         lastWorktreeByGroup?: Record<string, string>;
         hasMoreSavedRepos?: boolean;
       }>('app_list_repos', {
-        scopedRepoPaths: state.scopedRepoPaths.length > 0 ? state.scopedRepoPaths : undefined,
+        resyncWorkspace: true,
+        conversationId: state.conversationId || undefined,
       });
       if (Array.isArray(res.repos) && res.repos.length > 0) {
         state.repos = res.repos;
         if (Array.isArray(res.scopedRepoPaths)) state.scopedRepoPaths = res.scopedRepoPaths;
+        state.scopeKey = typeof res.scopeKey === 'string' ? res.scopeKey : '';
+        if (res.conversationId) state.conversationId = res.conversationId;
         if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
         state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
         if (!state.repos.some((r) => r.path === state.selectedRepo)) {
@@ -4297,11 +4332,15 @@ async function init() {
         const res = await callTool<{
           repos: RepoInfo[];
           scopedRepoPaths?: string[];
+          scopeKey?: string | null;
+          conversationId?: string;
           lastWorktreeByGroup?: Record<string, string>;
           hasMoreSavedRepos?: boolean;
         }>('app_list_repos', {});
         state.repos = res.repos || [];
         state.scopedRepoPaths = res.scopedRepoPaths || [];
+        state.scopeKey = typeof res.scopeKey === 'string' ? res.scopeKey : '';
+        if (res.conversationId) state.conversationId = res.conversationId;
         if (res.lastWorktreeByGroup) state.lastWorktreeByGroup = res.lastWorktreeByGroup;
         state.hasMoreSavedRepos = Boolean(res.hasMoreSavedRepos);
         if (state.repos.length > 0) {
