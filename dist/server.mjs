@@ -57167,11 +57167,23 @@ async function loadWorkspacesStore() {
     byProject: raw.byProject && typeof raw.byProject === "object" ? raw.byProject : {}
   };
 }
+function resolveArtifactsDirForConversation(conversationId) {
+  if (!conversationId || !/^[a-zA-Z0-9._-]+$/.test(conversationId)) return void 0;
+  const candidates = [
+    path2.join(path2.dirname(path2.dirname(DATA_DIR)), "brain", conversationId),
+    path2.join(os.homedir(), ".gemini", "antigravity", "brain", conversationId)
+  ];
+  for (const dir of candidates) {
+    if (fsSync.existsSync(dir)) return dir;
+  }
+  return void 0;
+}
 function extractHostContext(extra, fallbackConversationId) {
   const meta3 = extra?._meta || {};
   const convFromMeta = typeof meta3["antigravity.google/conversation_id"] === "string" ? meta3["antigravity.google/conversation_id"].trim() : typeof meta3["antigravity.google/root_conversation_id"] === "string" ? meta3["antigravity.google/root_conversation_id"].trim() : "";
   const conversationId = convFromMeta || fallbackConversationId || void 0;
-  const artifactsDir = typeof meta3["antigravity.google/artifacts_dir"] === "string" && meta3["antigravity.google/artifacts_dir"].trim() ? meta3["antigravity.google/artifacts_dir"].trim() : void 0;
+  const artifactsFromMeta = typeof meta3["antigravity.google/artifacts_dir"] === "string" && meta3["antigravity.google/artifacts_dir"].trim() ? meta3["antigravity.google/artifacts_dir"].trim() : void 0;
+  const artifactsDir = artifactsFromMeta || resolveArtifactsDirForConversation(conversationId);
   return { conversationId, artifactsDir };
 }
 function findGitTopFast(candidatePath) {
@@ -57334,7 +57346,7 @@ async function inferWorkspacesFromTranscript(artifactsDir) {
             pathRegex.lastIndex = 0;
             let m;
             let count = 0;
-            while ((m = pathRegex.exec(cmd)) !== null && count < 6) {
+            while ((m = pathRegex.exec(cmd)) !== null && count < 16) {
               count++;
               await recordCandidate(m[1], 2, false);
             }

@@ -216,6 +216,18 @@ async function loadWorkspacesStore(): Promise<WorkspacesStore> {
   };
 }
 
+function resolveArtifactsDirForConversation(conversationId?: string): string | undefined {
+  if (!conversationId || !/^[a-zA-Z0-9._-]+$/.test(conversationId)) return undefined;
+  const candidates = [
+    path.join(path.dirname(path.dirname(DATA_DIR)), 'brain', conversationId),
+    path.join(os.homedir(), '.gemini', 'antigravity', 'brain', conversationId),
+  ];
+  for (const dir of candidates) {
+    if (fsSync.existsSync(dir)) return dir;
+  }
+  return undefined;
+}
+
 function extractHostContext(
   extra?: { _meta?: Record<string, unknown> },
   fallbackConversationId?: string
@@ -228,11 +240,12 @@ function extractHostContext(
         ? meta['antigravity.google/root_conversation_id'].trim()
         : '';
   const conversationId = convFromMeta || fallbackConversationId || undefined;
-  const artifactsDir =
+  const artifactsFromMeta =
     typeof meta['antigravity.google/artifacts_dir'] === 'string' &&
     meta['antigravity.google/artifacts_dir'].trim()
       ? meta['antigravity.google/artifacts_dir'].trim()
       : undefined;
+  const artifactsDir = artifactsFromMeta || resolveArtifactsDirForConversation(conversationId);
   return { conversationId, artifactsDir };
 }
 
@@ -435,7 +448,7 @@ async function inferWorkspacesFromTranscript(
             pathRegex.lastIndex = 0;
             let m: RegExpExecArray | null;
             let count = 0;
-            while ((m = pathRegex.exec(cmd)) !== null && count < 6) {
+            while ((m = pathRegex.exec(cmd)) !== null && count < 16) {
               count++;
               await recordCandidate(m[1], 2, false);
             }
